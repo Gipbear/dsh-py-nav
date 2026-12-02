@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { LspStatusSnapshot, RemotePyLspConfig, ResolvedLocation, SymbolItem } from '../shared/protocol.ts'
-import { remotePyLspApi } from './api.ts'
+import type { LspProbeReport, LspStatusSnapshot, RemotePyLspConfig, ResolvedLocation, SymbolItem } from '../shared/protocol.ts'
+import { PyNavApiError, remotePyLspApi } from './api.ts'
 import {
   detectMonacoTheme,
   ensureMonacoSetup,
@@ -71,7 +71,10 @@ export function PythonLspEditor({
   const [symbols, setSymbols] = useState<Array<{ label: string; line: number; col: number }>>([])
   const [refsPanel, setRefsPanel] = useState<{ symbol: string; locations: ResolvedLocation[] } | null>(null)
   const [status, setStatus] = useState<LspStatusSnapshot | null>(externalStatus ?? null)
+  const [probeReport, setProbeReport] = useState<LspProbeReport | null>(externalStatus?.probeReport ?? null)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [installingLsp, setInstallingLsp] = useState(false)
+  const [installLog, setInstallLog] = useState<string | null>(null)
   const [loadingFile, setLoadingFile] = useState(false)
   const [showConfig, setShowConfig] = useState(false)
   const [draftConfig, setDraftConfig] = useState<Partial<RemotePyLspConfig>>({})
@@ -80,20 +83,33 @@ export function PythonLspEditor({
   const currentEntry = historyIdx >= 0 ? history[historyIdx] : undefined
   const activePathRef = useRef<string>('')
 
+  const recordError = useCallback((err: unknown) => {
+    setErrorMsg(err instanceof Error ? err.message : String(err))
+    if (err instanceof PyNavApiError && err.status) {
+      setStatus(err.status)
+      if (err.status.probeReport) setProbeReport(err.status.probeReport)
+      onStatusChange?.(err.status)
+    }
+  }, [onStatusChange])
+
   useEffect(() => {
-    if (externalStatus) setStatus(externalStatus)
+    if (externalStatus) {
+      setStatus(externalStatus)
+      if (externalStatus.probeReport) setProbeReport(externalStatus.probeReport)
+    }
   }, [externalStatus])
 
   const refreshStatus = useCallback(async () => {
     try {
       const s = await remotePyLspApi.status()
       setStatus(s)
+      if (s.probeReport) setProbeReport(s.probeReport)
       setDraftConfig(s.config)
       onStatusChange?.(s)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      recordError(err)
     }
-  }, [onStatusChange])
+  }, [onStatusChange, recordError])
 
   useEffect(() => {
     void refreshStatus()
@@ -130,14 +146,15 @@ export function PythonLspEditor({
         setSymbols(flattenSymbols(syms))
         if (st) {
           setStatus(st)
+          if (st.probeReport) setProbeReport(st.probeReport)
           onStatusChange?.(st)
         }
         setErrorMsg(null)
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : String(err))
+        recordError(err)
       }
     },
-    [onActivePathChange, onStatusChange, revealInEditor],
+    [onActivePathChange, onStatusChange, recordError, revealInEditor],
   )
 
   const navigateTo = useCallback(
@@ -339,9 +356,9 @@ export function PythonLspEditor({
         column: first.range.start.character + 1,
       })
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      recordError(err)
     }
-  }, [currentEntry, navigateTo])
+  }, [currentEntry, navigateTo, recordError])
 
   const triggerReferences = useCallback(async () => {
     const editor = editorRef.current
@@ -360,9 +377,53 @@ export function PythonLspEditor({
       // Also open Monaco's native Peek References widget for IDE-like experience
       editor.trigger('dsh-py-nav', 'editor.action.referenceSearch.trigger', null)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      recordError(err)
     }
-  }, [currentEntry])
+  }, [currentEntry, recordError])
+
+  const handleProbe = useCallback(async () => {
+    setErrorMsg(null)
+    setInstallLog(null)
+    try {
+      const { probe, status: nextStatus } = await remotePyLspApi.probe(currentEntry?.remotePath)
+      setProbeReport(probe)
+      setStatus(nextStatus)
+      onStatusChange?.(nextStatus)
+      if (!probe.resolved) {
+        setErrorMsg(
+          `No Python LSP server found on ${probe.targetLabel}.`
+          + (probe.recommendedInstallCommand ? ` Recommended: ${probe.recommendedInstallCommand}` : ''),
+        )
+      }
+    } catch (err) {
+      recordError(err)
+    }
+  }, [currentEntry?.remotePath, onStatusChange, recordError])
+
+  const handleOneClickInstall = useCallback(async () => {
+    setInstallingLsp(true)
+    setInstallLog('正在目标机器执行安装，请稍候…')
+    try {
+      const res = await remotePyLspApi.install(currentEntry?.remotePath)
+      setStatus(res.status)
+      if (res.status.probeReport) setProbeReport(res.status.probeReport)
+      onStatusChange?.(res.status)
+      if (res.ok) {
+        setErrorMsg(null)
+        setInstallLog(null)
+        if (currentEntry) {
+          await attachEntryToEditor(currentEntry)
+        }
+      } else {
+        const out = [res.stderr, res.stdout].filter(Boolean).join('\n').trim()
+        setInstallLog(`安装失败 (exit ${res.exitCode}): ${out.slice(-600) || '(无输出)'}`)
+      }
+    } catch (err) {
+      setInstallLog(`安装请求失败: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setInstallingLsp(false)
+    }
+  }, [attachEntryToEditor, currentEntry, onStatusChange])
 
   const handleSaveConfig = useCallback(async () => {
     setSavingConfig(true)
@@ -370,6 +431,7 @@ export function PythonLspEditor({
     try {
       const updated = await remotePyLspApi.updateConfig(draftConfig)
       setStatus(updated)
+      if (updated.probeReport) setProbeReport(updated.probeReport)
       setDraftConfig(updated.config)
       onStatusChange?.(updated)
       setShowConfig(false)
@@ -377,11 +439,11 @@ export function PythonLspEditor({
         await attachEntryToEditor(currentEntry)
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err))
+      recordError(err)
     } finally {
       setSavingConfig(false)
     }
-  }, [attachEntryToEditor, currentEntry, draftConfig, onStatusChange])
+  }, [attachEntryToEditor, currentEntry, draftConfig, onStatusChange, recordError])
 
   const dotClass =
     status?.state === 'ready'
@@ -548,18 +610,21 @@ export function PythonLspEditor({
           </div>
 
           <div className="dsh-pylsp-field">
-            <label>LSP Engine</label>
-            <select
+            <label>LSP Engine (or absolute path)</label>
+            <input
+              list="dsh-pylsp-server-presets"
               value={draftConfig.server ?? 'auto'}
               onChange={(e) =>
                 setDraftConfig((c) => ({ ...c, server: e.target.value as RemotePyLspConfig['server'] }))
               }
-            >
-              <option value="auto">Auto (ty → basedpyright → pyright)</option>
-              <option value="ty">ty server</option>
-              <option value="basedpyright">basedpyright-langserver</option>
-              <option value="pyright">pyright-langserver</option>
-            </select>
+              placeholder="auto / ty / basedpyright / /abs/path/ty"
+            />
+            <datalist id="dsh-pylsp-server-presets">
+              <option value="auto" />
+              <option value="ty" />
+              <option value="basedpyright" />
+              <option value="pyright" />
+            </datalist>
           </div>
 
           <div className="dsh-pylsp-field" style={{ justifyContent: 'flex-end', flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
@@ -571,6 +636,9 @@ export function PythonLspEditor({
             >
               {savingConfig ? 'Connecting…' : 'Save & Connect'}
             </button>
+            <button type="button" className="dsh-pylsp-btn" onClick={() => void handleProbe()}>
+              Probe Env
+            </button>
             <button type="button" className="dsh-pylsp-btn" onClick={() => setShowConfig(false)}>
               Cancel
             </button>
@@ -580,7 +648,42 @@ export function PythonLspEditor({
 
       {errorMsg && (
         <div className="dsh-pylsp-banner" data-pylsp-error>
-          <span>{errorMsg}</span>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ whiteSpace: 'pre-wrap', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', fontSize: 11 }}>
+              {errorMsg}
+            </div>
+            {probeReport && !probeReport.resolved && probeReport.recommendedInstallCommand && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="dsh-pylsp-btn dsh-pylsp-btn-primary"
+                  disabled={installingLsp}
+                  onClick={() => void handleOneClickInstall()}
+                >
+                  {installingLsp ? '正在安装…' : `一键安装 (${probeReport.targetLabel})`}
+                </button>
+                <button
+                  type="button"
+                  className="dsh-pylsp-btn"
+                  onClick={() => void navigator.clipboard?.writeText(probeReport.recommendedInstallCommand || '')}
+                >
+                  复制命令
+                </button>
+                <button
+                  type="button"
+                  className="dsh-pylsp-btn"
+                  onClick={() => void handleProbe()}
+                >
+                  重新检测
+                </button>
+              </div>
+            )}
+            {installLog && (
+              <pre style={{ margin: '6px 0 0', fontSize: 10.5, whiteSpace: 'pre-wrap', opacity: 0.9 }}>
+                {installLog}
+              </pre>
+            )}
+          </div>
           <button type="button" className="dsh-pylsp-btn" onClick={() => setErrorMsg(null)}>
             Dismiss
           </button>

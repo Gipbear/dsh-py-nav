@@ -1,6 +1,8 @@
 import type {
   HoverResult,
+  InstallLspResult,
   LspPosition,
+  LspProbeReport,
   LspStatusSnapshot,
   RemoteFileEntry,
   RemotePyLspConfig,
@@ -8,6 +10,16 @@ import type {
   ResolvedLocation,
   SymbolItem,
 } from '../shared/protocol.ts'
+
+export class PyNavApiError extends Error {
+  readonly status?: LspStatusSnapshot
+
+  constructor(message: string, status?: LspStatusSnapshot) {
+    super(message)
+    this.name = 'PyNavApiError'
+    this.status = status
+  }
+}
 
 const API_ROUTE = 'api/py-nav'
 
@@ -38,8 +50,9 @@ async function callAction<T>(action: string, payload: Record<string, unknown> = 
     throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`)
   }
   if (!res.ok) {
-    const msg = (parsed as { error?: string })?.error || `HTTP ${res.status}`
-    throw new Error(msg)
+    const errObj = parsed as { error?: string; status?: LspStatusSnapshot }
+    const msg = errObj?.error || `HTTP ${res.status}`
+    throw new PyNavApiError(msg, errObj?.status)
   }
   return parsed as T
 }
@@ -47,6 +60,25 @@ async function callAction<T>(action: string, payload: Record<string, unknown> = 
 export const remotePyLspApi = {
   status(): Promise<LspStatusSnapshot> {
     return callAction<LspStatusSnapshot>('status')
+  },
+
+  probe(path?: string): Promise<{ probe: LspProbeReport; status: LspStatusSnapshot }> {
+    return callAction<{ probe: LspProbeReport; status: LspStatusSnapshot }>('probe', path ? { path } : {})
+  },
+
+  async install(path?: string): Promise<InstallLspResult> {
+    const doFetch = getCarrierFetch()
+    const res = await doFetch(API_ROUTE, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ action: 'install', ...(path ? { path } : {}) }),
+    })
+    const text = await res.text()
+    try {
+      return (text ? JSON.parse(text) : {}) as InstallLspResult
+    } catch {
+      throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`)
+    }
   },
 
   updateConfig(patch: Partial<RemotePyLspConfig>): Promise<LspStatusSnapshot> {

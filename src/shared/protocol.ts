@@ -4,7 +4,8 @@
 
 export type TransportKind = 'wsl' | 'ssh' | 'local'
 
-export type LspServerKind = 'auto' | 'ty' | 'basedpyright' | 'pyright' | 'custom'
+/** Built-in LSP engine name, 'auto', 'custom', or a direct executable path (e.g. '/opt/bin/ty'). */
+export type LspServerKind = 'auto' | 'ty' | 'basedpyright' | 'pyright' | 'custom' | (string & {})
 
 export interface RemotePyLspConfig {
   /** Connection transport to the Linux/WSL host running Python & the LSP. */
@@ -89,6 +90,46 @@ export interface RemoteReadResult {
   mtimeMs: number
 }
 
+export interface LspProbeCandidate {
+  name: string
+  path: string | null
+  command?: string
+}
+
+export interface LspProbeReport {
+  targetLabel: string
+  remoteRoot: string
+  pathEnv: string
+  candidates: LspProbeCandidate[]
+  tools: {
+    uv: string | null
+    pip: string | null
+    pip3: string | null
+    python3: string | null
+    pipx: string | null
+    npm: string | null
+    node: string | null
+  }
+  pipIndexUrl?: string
+  pipTrustedHost?: string
+  inferredTrustedHost?: string
+  recommendedInstallCommand?: string
+  recommendedInstallReason?: string
+  resolved?: {
+    serverName: string
+    command: string
+  }
+}
+
+export interface InstallLspResult {
+  ok: boolean
+  command: string
+  exitCode: number
+  stdout: string
+  stderr: string
+  status: LspStatusSnapshot
+}
+
 export interface LspStatusSnapshot {
   state: 'idle' | 'starting' | 'ready' | 'error'
   transport: TransportKind
@@ -100,5 +141,6 @@ export interface LspStatusSnapshot {
   pid?: number
   lastError?: string
   lastLatencyMs?: number
+  probeReport?: LspProbeReport
   config: RemotePyLspConfig
 }

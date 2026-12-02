@@ -1,5 +1,5 @@
-import type { HoverResult, LspPosition, ResolvedLocation } from '../shared/protocol.ts'
-import { remotePyLspApi } from './api.ts'
+import type { HoverResult, LspPosition, LspProbeReport, ResolvedLocation } from '../shared/protocol.ts'
+import { PyNavApiError, remotePyLspApi } from './api.ts'
 
 export interface DshRemoteBridgeDeps {
   openRemoteFile: (sessionId: string | null, remotePath: string, line: number) => void
@@ -214,12 +214,24 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
   let hoverReqId = 0
   let ctrlHeld = false
 
-  // Shared floating UI overlays (toast, hover tooltip, definition picker)
+  // Shared floating UI overlays (toast, hover tooltip, definition picker, setup card)
   let toastEl: HTMLDivElement | null = null
   let toastTimer: number | null = null
   let hoverEl: HTMLDivElement | null = null
   let pickerEl: HTMLDivElement | null = null
   let activeRefsDrawer: HTMLDivElement | null = null
+  let setupCardEl: HTMLDivElement | null = null
+  let lastProbeReport: LspProbeReport | null = null
+  let lastProbePath = ''
+  let probeInFlight = false
+  const probedWorkspaces = new Set<string>()
+
+  const hideSetupCard = () => {
+    if (setupCardEl) {
+      setupCardEl.remove()
+      setupCardEl = null
+    }
+  }
 
   const hideHover = () => {
     if (hoverTimer !== null) {
@@ -414,7 +426,12 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
     activeRefsDrawer = drawer
   }
 
-  const updateBadges = (label?: string) => {
+  const workspaceKeyFor = (filePath: string): string => {
+    const parts = filePath.split('/').filter(Boolean)
+    return '/' + parts.slice(0, Math.min(3, Math.max(1, parts.length - 1))).join('/')
+  }
+
+  const updateBadges = (label?: string, state?: 'ok' | 'missing' | 'loading' | 'error') => {
     const containers = document.querySelectorAll('[data-rw-file]')
     containers.forEach((node) => {
       const el = node as HTMLElement
@@ -422,20 +439,213 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
       if (!isPythonFilePath(path)) return
       const statusBar = el.querySelector('.dsh-rw-file-status')
       if (!statusBar) return
-      let badge = statusBar.querySelector('[data-py-lsp-badge]') as HTMLSpanElement | null
+      let badge = statusBar.querySelector('[data-py-lsp-badge]') as HTMLButtonElement | null
       if (!badge) {
-        badge = document.createElement('span')
+        badge = document.createElement('button')
+        badge.type = 'button'
         badge.setAttribute('data-py-lsp-badge', '')
         badge.className = 'dsh-py-lsp-rw-badge'
-        badge.title = 'dsh-py-nav: Ctrl+Click / F12 跳定义 · Shift+F12 查引用 · Ctrl+悬停看类型 · Alt+←/→ 返回'
+        badge.title = 'dsh-py-nav: Ctrl+Click / F12 跳定义 · Shift+F12 查引用 · Ctrl+悬停看类型 · Alt+←/→ 返回 (点击查看环境/安装)'
+        badge.addEventListener('click', (ev) => {
+          ev.preventDefault()
+          ev.stopPropagation()
+          void runProbeForPath(path, true)
+        })
         statusBar.appendChild(badge)
+      }
+      if (state) {
+        badge.dataset.state = state
       }
       if (label) {
         badge.textContent = label
       } else if (!badge.textContent) {
         badge.textContent = 'PyNav · Ctrl+Click'
       }
+
+      // Proactive one-time probe per workspace when user opens a `.py` file
+      const wsKey = workspaceKeyFor(path)
+      if (!probedWorkspaces.has(wsKey) && !probeInFlight) {
+        probedWorkspaces.add(wsKey)
+        void runProbeForPath(path, false)
+      }
     })
+  }
+
+  const showSetupCard = (report: LspProbeReport, filePath: string) => {
+    hideSetupCard()
+    const card = document.createElement('div')
+    card.className = 'dsh-py-lsp-rw-setup'
+    card.setAttribute('data-py-lsp-setup-card', '')
+
+    const header = document.createElement('div')
+    header.className = 'dsh-py-lsp-rw-setup-header'
+    const title = document.createElement('span')
+    title.textContent = report.resolved
+      ? `dsh-py-nav · 已就绪 (${report.resolved.serverName} @ ${report.targetLabel})`
+      : `dsh-py-nav · 缺少 Python LSP (${report.targetLabel})`
+    const closeBtn = document.createElement('button')
+    closeBtn.type = 'button'
+    closeBtn.className = 'dsh-py-lsp-rw-refs-close'
+    closeBtn.textContent = '✕'
+    closeBtn.addEventListener('click', () => hideSetupCard())
+    header.append(title, closeBtn)
+    card.appendChild(header)
+
+    const body = document.createElement('div')
+    body.className = 'dsh-py-lsp-rw-setup-body'
+
+    const summary = document.createElement('div')
+    summary.className = 'dsh-py-lsp-rw-setup-desc'
+    if (report.resolved) {
+      summary.textContent = `当前使用命令：${report.resolved.command}`
+    } else {
+      const parts: string[] = [
+        `在 ${report.targetLabel} 上未探测到可用的 Python 语言服务器 (ty / basedpyright / pyright)。`,
+      ]
+      if (report.recommendedInstallReason) {
+        parts.push(`环境诊断：${report.recommendedInstallReason}。`)
+      }
+      if (report.inferredTrustedHost) {
+        parts.push(`检测到内网 http:// pip 源 (${report.inferredTrustedHost}) 未配置 trusted-host，已自动补充 --trusted-host 参数。`)
+      }
+      summary.textContent = parts.join(' ')
+    }
+    body.appendChild(summary)
+
+    const logBox = document.createElement('pre')
+    logBox.className = 'dsh-py-lsp-rw-setup-log'
+    logBox.style.display = 'none'
+
+    if (!report.resolved && report.recommendedInstallCommand) {
+      const cmdPre = document.createElement('pre')
+      cmdPre.className = 'dsh-py-lsp-rw-setup-cmd'
+      cmdPre.textContent = report.recommendedInstallCommand
+      body.appendChild(cmdPre)
+
+      const actions = document.createElement('div')
+      actions.className = 'dsh-py-lsp-rw-setup-actions'
+
+      const installBtn = document.createElement('button')
+      installBtn.type = 'button'
+      installBtn.className = 'dsh-pylsp-btn dsh-pylsp-btn-primary'
+      installBtn.textContent = `一键在 ${report.targetLabel} 安装`
+      installBtn.addEventListener('click', async () => {
+        installBtn.disabled = true
+        installBtn.textContent = '正在安装中，请稍候…'
+        logBox.style.display = 'block'
+        logBox.textContent = `$ ${report.recommendedInstallCommand}\n正在执行…`
+        try {
+          const res = await remotePyLspApi.install(filePath)
+          if (res.ok) {
+            const srv = res.status.resolvedServer || 'ty'
+            lastProbeReport = res.status.probeReport ?? null
+            updateBadges(`PyNav (${srv}) · Ctrl+Click`, 'ok')
+            logBox.textContent = `✓ 安装成功！已启动 ${srv}，现在可以直接 Ctrl+Click / F12 跳转。\n${(res.stdout || '').trim().slice(-400)}`
+            installBtn.textContent = '已就绪 ✓'
+            window.setTimeout(() => hideSetupCard(), 3500)
+          } else {
+            installBtn.disabled = false
+            installBtn.textContent = '重试安装'
+            const out = [res.stderr, res.stdout].filter(Boolean).join('\n').trim()
+            logBox.textContent = `安装失败 (exit ${res.exitCode}):\n${out.slice(-800) || '(无输出)'}`
+          }
+        } catch (err) {
+          installBtn.disabled = false
+          installBtn.textContent = '重试安装'
+          logBox.textContent = `安装请求失败: ${err instanceof Error ? err.message : String(err)}`
+        }
+      })
+
+      const copyBtn = document.createElement('button')
+      copyBtn.type = 'button'
+      copyBtn.className = 'dsh-pylsp-btn'
+      copyBtn.textContent = '复制命令'
+      copyBtn.addEventListener('click', () => {
+        void navigator.clipboard?.writeText(report.recommendedInstallCommand || '').then(() => {
+          copyBtn.textContent = '已复制 ✓'
+          window.setTimeout(() => { copyBtn.textContent = '复制命令' }, 1800)
+        })
+      })
+
+      const recheckBtn = document.createElement('button')
+      recheckBtn.type = 'button'
+      recheckBtn.className = 'dsh-pylsp-btn'
+      recheckBtn.textContent = '重新检测'
+      recheckBtn.addEventListener('click', () => {
+        void runProbeForPath(filePath, true)
+      })
+
+      actions.append(installBtn, copyBtn, recheckBtn)
+      body.appendChild(actions)
+    } else if (!report.resolved) {
+      const actions = document.createElement('div')
+      actions.className = 'dsh-py-lsp-rw-setup-actions'
+      const recheckBtn = document.createElement('button')
+      recheckBtn.type = 'button'
+      recheckBtn.className = 'dsh-pylsp-btn'
+      recheckBtn.textContent = '重新检测'
+      recheckBtn.addEventListener('click', () => void runProbeForPath(filePath, true))
+      actions.appendChild(recheckBtn)
+      body.appendChild(actions)
+    }
+
+    body.appendChild(logBox)
+
+    const details = document.createElement('details')
+    details.className = 'dsh-py-lsp-rw-setup-details'
+    const sum = document.createElement('summary')
+    sum.textContent = '查看探测详情 (候选 LSP / 工具 / PATH)'
+    const pre = document.createElement('pre')
+    const detailLines = [
+      `Target: ${report.targetLabel}${report.remoteRoot ? ` (${report.remoteRoot})` : ''}`,
+      'Candidates:',
+      ...report.candidates.map((c) => `  - ${c.name}: ${c.path ?? 'MISSING'}`),
+      'Tools:',
+      `  uv=${report.tools.uv ?? 'MISSING'} | pip3=${report.tools.pip3 ?? 'MISSING'} | pip=${report.tools.pip ?? 'MISSING'} | python3=${report.tools.python3 ?? 'MISSING'} | npm=${report.tools.npm ?? 'MISSING'}`,
+      ...(report.pipIndexUrl ? [`pip index-url: ${report.pipIndexUrl} (trusted-host: ${report.pipTrustedHost || 'not set'})`] : []),
+      `PATH: ${report.pathEnv || '(empty)'}`,
+    ]
+    pre.textContent = detailLines.join('\n')
+    details.append(sum, pre)
+    body.appendChild(details)
+
+    card.appendChild(body)
+    document.body.appendChild(card)
+    setupCardEl = card
+  }
+
+  const runProbeForPath = async (filePath: string, openCard: boolean) => {
+    if (probeInFlight && !openCard) return
+    probeInFlight = true
+    lastProbePath = filePath
+    try {
+      const { probe } = await remotePyLspApi.probe(filePath)
+      lastProbeReport = probe
+      if (probe.resolved) {
+        updateBadges(`PyNav (${probe.resolved.serverName}) · Ctrl+Click`, 'ok')
+        if (openCard) showSetupCard(probe, filePath)
+      } else {
+        updateBadges('⚠ PyNav: 缺 LSP (点击安装)', 'missing')
+        if (openCard) showSetupCard(probe, filePath)
+      }
+    } catch (err) {
+      if (openCard) {
+        showToast(`dsh-py-nav 环境探测失败: ${err instanceof Error ? err.message : String(err)}`, true)
+      }
+    } finally {
+      probeInFlight = false
+    }
+  }
+
+  const handleNavError = (err: unknown, path: string) => {
+    const report = (err instanceof PyNavApiError ? err.status?.probeReport : undefined) ?? lastProbeReport
+    if (report && !report.resolved) {
+      updateBadges('⚠ PyNav: 缺 LSP (点击安装)', 'missing')
+      showSetupCard(report, path || lastProbePath)
+      return
+    }
+    updateBadges('PyNav 异常', 'error')
+    showToast(`dsh-py-nav: ${err instanceof Error ? err.message : String(err)}`, true)
   }
 
   const triggerDefinition = async (
@@ -448,11 +658,11 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
   ) => {
     hideHover()
     hidePicker()
-    updateBadges('PyNav 跳转中…')
+    updateBadges('PyNav 跳转中…', 'loading')
     try {
       const locations = await remotePyLspApi.definition(path, pos, text)
       const st = await remotePyLspApi.status().catch(() => null)
-      updateBadges(st?.resolvedServer ? `PyNav (${st.resolvedServer}) · Ctrl+Click` : 'PyNav · Ctrl+Click')
+      updateBadges(st?.resolvedServer ? `PyNav (${st.resolvedServer}) · Ctrl+Click` : 'PyNav · Ctrl+Click', 'ok')
 
       if (!locations || locations.length === 0) {
         showToast(`未找到定义 (${path.split('/').pop()}:${pos.line + 1})`)
@@ -464,8 +674,7 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
         showDefinitionPicker(container, path, pos.line + 1, locations, clientX, clientY)
       }
     } catch (err) {
-      updateBadges('PyNav 异常')
-      showToast(`dsh-py-nav: ${err instanceof Error ? err.message : String(err)}`, true)
+      handleNavError(err, path)
     }
   }
 
@@ -478,15 +687,14 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
   ) => {
     hideHover()
     hidePicker()
-    updateBadges('PyNav 查引用…')
+    updateBadges('PyNav 查引用…', 'loading')
     try {
       const locations = await remotePyLspApi.references(path, pos, true, text)
       const st = await remotePyLspApi.status().catch(() => null)
-      updateBadges(st?.resolvedServer ? `PyNav (${st.resolvedServer}) · Ctrl+Click` : 'PyNav · Ctrl+Click')
+      updateBadges(st?.resolvedServer ? `PyNav (${st.resolvedServer}) · Ctrl+Click` : 'PyNav · Ctrl+Click', 'ok')
       showReferencesDrawer(container, path, pos.line + 1, word, locations)
     } catch (err) {
-      updateBadges('PyNav 异常')
-      showToast(`dsh-py-nav: ${err instanceof Error ? err.message : String(err)}`, true)
+      handleNavError(err, path)
     }
   }
 
@@ -580,6 +788,7 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
       hideHover()
       hidePicker()
       hideRefsDrawer()
+      hideSetupCard()
       return
     }
 
@@ -679,6 +888,7 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
     hideHover()
     hidePicker()
     hideRefsDrawer()
+    hideSetupCard()
     if (toastEl) {
       toastEl.remove()
       toastEl = null

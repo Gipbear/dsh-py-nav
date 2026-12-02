@@ -1,6 +1,6 @@
 {
   "name": "dsh-py-nav",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Python code navigation plugin (Go to Definition, Find References, Hover, Outline) for DeepSeek Harness — works on local Linux/WSL/Windows projects and SSH / dsh-remote workspaces via ty / basedpyright / pyright",
   "license": "MIT",
   "homepage": "https://github.com/Gipbear/dsh-py-nav",
@@ -55,6 +55,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",
+    "test:probe": "node test/probe-and-install.test.mjs",
     "test:wsl": "node test/wsl-lsp.integration.mjs",
     "test:local": "node test/remote-linux-local.integration.mjs",
     "test:ssh": "node test/ssh-dsh-remote.integration.mjs"

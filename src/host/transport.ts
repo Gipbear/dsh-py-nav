@@ -3,7 +3,13 @@ import { homedir } from 'node:os'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { readFile, readdir, stat } from 'node:fs/promises'
 import { dirname as pathDirname, join as pathJoin, posix as pathPosix, resolve as pathResolve } from 'node:path'
-import type { RemoteFileEntry, RemotePyLspConfig, RemoteReadResult } from '../shared/protocol.ts'
+import type {
+  LspProbeCandidate,
+  LspProbeReport,
+  RemoteFileEntry,
+  RemotePyLspConfig,
+  RemoteReadResult,
+} from '../shared/protocol.ts'
 
 /** Quote a string safely for POSIX single-quoted bash arguments. */
 export function shellQuote(value: string): string {
@@ -259,8 +265,13 @@ export function spawnRemoteCommand(
   config: RemotePyLspConfig,
   bashScript: string,
 ): ChildProcessWithoutNullStreams {
-  // Ensure common user binary locations (~/.local/bin, ~/node/bin, ~/.cargo/bin) are in PATH
-  const envPreamble = 'export PATH="$HOME/.local/bin:$HOME/node/bin:$HOME/.cargo/bin:$PATH"\n'
+  // Ensure common user binary locations (uv tools, pip --user, pipx, pyenv, conda, cargo, node) are in PATH
+  const envPreamble = [
+    'export PATH="$HOME/.local/bin:$HOME/node/bin:$HOME/.cargo/bin:$HOME/.pyenv/shims:$HOME/miniconda3/bin:$HOME/anaconda3/bin:/usr/local/bin:$PATH"',
+    'for _d in "$HOME"/.local/share/uv/tools/*/bin "$HOME"/.pipx/venvs/*/bin; do [ -d "$_d" ] && PATH="$PATH:$_d"; done',
+    'export PATH',
+    '',
+  ].join('\n')
   const fullScript = `${envPreamble}${bashScript}`
   // Base64-wrap via process substitution (`source <(echo ... | base64 -d)`) — zero quotes/metacharacters
   // survive Windows wsl.exe & OpenSSH argv parsing untouched while leaving stdin completely free for LSP stdio!
@@ -286,6 +297,7 @@ export function spawnRemoteCommand(
     const args: string[] = [
       '-T',
       '-o', 'BatchMode=yes',
+      '-o', 'ClearAllForwardings=yes',
       '-o', 'ServerAliveInterval=30',
       '-o', 'ServerAliveCountMax=3',
     ]
@@ -363,6 +375,381 @@ export function execRemote(
 export interface DetectedLspCommand {
   serverName: string
   command: string
+  report: LspProbeReport
+}
+
+export class LspNotFoundError extends Error {
+  readonly report: LspProbeReport
+
+  constructor(message: string, report: LspProbeReport) {
+    super(message)
+    this.name = 'LspNotFoundError'
+    this.report = report
+  }
+}
+
+const BUILTIN_SERVER_KINDS = new Set(['auto', 'ty', 'basedpyright', 'pyright', 'custom'])
+
+/**
+ * Quote a POSIX executable path while preserving leading `~/` expansion for `$HOME/`.
+ */
+function shellQuotePath(rawPath: string): string {
+  const trimmed = rawPath.trim()
+  if (trimmed === '~') return '"$HOME"'
+  if (trimmed.startsWith('~/')) {
+    return `"$HOME/"${shellQuote(trimmed.slice(2))}`
+  }
+  return shellQuote(trimmed)
+}
+
+/**
+ * Resolve a direct executable path (or command with args) passed via `config.server`.
+ */
+export function parseDirectServerSpec(serverSpec: string): {
+  executable: string
+  serverName: string
+  command: string
+  hasExplicitArgs: boolean
+} {
+  const trimmed = serverSpec.trim()
+  const spaceIdx = trimmed.search(/\s/)
+  if (spaceIdx > 0) {
+    const executable = trimmed.slice(0, spaceIdx)
+    const base = pathPosix.basename(executable) || 'custom'
+    return { executable, serverName: base, command: trimmed, hasExplicitArgs: true }
+  }
+  const base = pathPosix.basename(trimmed) || 'custom'
+  const lower = base.toLowerCase()
+  const args = lower.includes('ty') && !lower.includes('pyright') ? 'server' : '--stdio'
+  return {
+    executable: trimmed,
+    serverName: base,
+    command: `${shellQuotePath(trimmed)} ${args}`,
+    hasExplicitArgs: false,
+  }
+}
+
+/**
+ * When pip's index-url uses plain `http://` and its host is not yet listed in trusted-host,
+ * return the hostname so we can add `--trusted-host <host>` automatically.
+ */
+export function extractHttpUntrustedHost(indexUrl?: string, trustedHost?: string): string | undefined {
+  const rawUrl = (indexUrl || '').trim()
+  if (!/^http:\/\//i.test(rawUrl)) return undefined
+  let hostname: string
+  try {
+    hostname = new URL(rawUrl).hostname.toLowerCase()
+  } catch {
+    return undefined
+  }
+  if (!hostname) return undefined
+  const trustedTokens = (trustedHost || '')
+    .split(/[\s,]+/)
+    .map((s) => s.trim().toLowerCase().replace(/:\d+$/, ''))
+    .filter(Boolean)
+  if (trustedTokens.includes(hostname)) return undefined
+  return hostname
+}
+
+/**
+ * Recommend an install command tailored to the actual tools & pip mirror on the target host.
+ */
+export function buildRecommendedInstall(
+  serverPreference: string,
+  tools: LspProbeReport['tools'],
+  inferredTrustedHost?: string,
+): { command?: string; reason?: string } {
+  const wantBasedPyright = serverPreference === 'basedpyright'
+  const wantPyright = serverPreference === 'pyright'
+  const pkg = wantBasedPyright ? 'basedpyright' : 'ty'
+  const trustedFlag = inferredTrustedHost ? ` --trusted-host ${inferredTrustedHost}` : ''
+  const trustedNote = inferredTrustedHost
+    ? ` (auto-added --trusted-host ${inferredTrustedHost} for http:// pip index)`
+    : ''
+
+  if (wantPyright) {
+    if (tools.npm && tools.node) {
+      return { command: 'npm install -g pyright', reason: 'Detected npm/node on target host' }
+    }
+    if (tools.uv) {
+      return { command: 'uv tool install basedpyright', reason: 'npm/node missing; uv is available for basedpyright' }
+    }
+    if (tools.pip3 || tools.pip || tools.python3) {
+      const pipCmd = tools.pip3 ? 'pip3' : tools.pip ? 'pip' : 'python3 -m pip'
+      return {
+        command: `${pipCmd} install --user${trustedFlag} ty`,
+        reason: `npm/node missing; ty works via pip without Node.js${trustedNote}`,
+      }
+    }
+    return { reason: 'Neither npm/node nor uv/pip was found on target host' }
+  }
+
+  if (tools.uv) {
+    return {
+      command: `uv tool install ${pkg}`,
+      reason: `Detected uv (${tools.uv})`,
+    }
+  }
+
+  if (tools.pip3 || tools.pip) {
+    const pipCmd = tools.pip3 ? 'pip3' : 'pip'
+    return {
+      command: `${pipCmd} install --user${trustedFlag} ${pkg}`,
+      reason: `uv not installed; using ${pipCmd} --user${trustedNote}`,
+    }
+  }
+
+  if (tools.python3) {
+    return {
+      command: `python3 -m pip install --user${trustedFlag} ${pkg}`,
+      reason: `uv/pip not on PATH; using python3 -m pip --user${trustedNote}`,
+    }
+  }
+
+  if (tools.pipx) {
+    return {
+      command: `pipx install ${pkg}`,
+      reason: `Detected pipx (${tools.pipx})`,
+    }
+  }
+
+  if (!wantBasedPyright && tools.npm && tools.node) {
+    return {
+      command: 'npm install -g pyright',
+      reason: 'uv/pip not installed; detected npm/node for pyright',
+    }
+  }
+
+  return {
+    reason: 'No supported installer (uv, pip3, pip, pipx, npm) was found on target host',
+  }
+}
+
+export function formatMissingLspError(report: LspProbeReport, requestedServer: string): string {
+  const lines: string[] = []
+  const targetDesc = report.remoteRoot ? `${report.targetLabel} (${report.remoteRoot})` : report.targetLabel
+  const targetServerLabel = requestedServer === 'auto' ? 'Python LSP server' : `"${requestedServer}"`
+  lines.push(`No ${targetServerLabel} found on ${targetDesc}.`)
+
+  if (report.recommendedInstallCommand) {
+    const note = report.recommendedInstallReason ? ` — ${report.recommendedInstallReason}` : ''
+    lines.push(`Install: ${report.recommendedInstallCommand}${note}`)
+  } else if (report.recommendedInstallReason) {
+    lines.push(`Hint: ${report.recommendedInstallReason}`)
+  }
+
+  const candSummary = report.candidates
+    .map((c) => `${c.name}=${c.path ?? 'MISSING'}`)
+    .join(', ')
+  lines.push(`Probed: ${candSummary}`)
+
+  const toolSummary = [
+    `uv=${report.tools.uv ?? 'MISSING'}`,
+    `pip3=${report.tools.pip3 ?? 'MISSING'}`,
+    `pip=${report.tools.pip ?? 'MISSING'}`,
+    `python3=${report.tools.python3 ?? 'MISSING'}`,
+    `npm=${report.tools.npm ?? 'MISSING'}`,
+  ].join(', ')
+  lines.push(`Tools: ${toolSummary}`)
+
+  if (report.pipIndexUrl) {
+    lines.push(
+      `pip index-url: ${report.pipIndexUrl}${report.pipTrustedHost ? ` (trusted-host: ${report.pipTrustedHost})` : ' (trusted-host: not set)'}`,
+    )
+  }
+  if (report.pathEnv) {
+    lines.push(`PATH: ${report.pathEnv}`)
+  }
+
+  return lines.join('\n')
+}
+
+/**
+ * Probe the target host's Python LSP candidates, PATH, available installers (uv/pip/python3/npm),
+ * and pip mirror config (`http://` index-url vs trusted-host).
+ */
+export async function probeRemoteLspEnvironment(config: RemotePyLspConfig): Promise<LspProbeReport> {
+  const targetLabel = formatTargetLabel(config)
+  const root = config.remoteRoot || '.'
+  const rawServer = (config.server || 'auto').trim() || 'auto'
+  const isDirectPath = !BUILTIN_SERVER_KINDS.has(rawServer)
+  const directSpec = isDirectPath ? parseDirectServerSpec(rawServer) : null
+
+  const probeLines = [
+    `cd ${shellQuote(root)} 2>/dev/null || true`,
+    `echo "ENV_PATH=$PATH"`,
+    // Candidates
+    `if [ -x .venv/bin/ty ]; then echo "CAND:ty_venv=.venv/bin/ty|.venv/bin/ty server"; else echo "CAND:ty_venv="; fi`,
+    `TY_BIN=$(command -v ty 2>/dev/null || true); if [ -n "$TY_BIN" ]; then echo "CAND:ty=$TY_BIN|$TY_BIN server"; else echo "CAND:ty="; fi`,
+    `if [ -x .venv/bin/python ] && .venv/bin/python -m ty --version >/dev/null 2>&1; then echo "CAND:ty_py_venv=.venv/bin/python -m ty|.venv/bin/python -m ty server"; else echo "CAND:ty_py_venv="; fi`,
+    `PY3_BIN=$(command -v python3 2>/dev/null || true); if [ -n "$PY3_BIN" ] && "$PY3_BIN" -m ty --version >/dev/null 2>&1; then echo "CAND:ty_py=$PY3_BIN -m ty|$PY3_BIN -m ty server"; else echo "CAND:ty_py="; fi`,
+    `if [ -x .venv/bin/basedpyright-langserver ]; then echo "CAND:basedpyright_venv=.venv/bin/basedpyright-langserver|.venv/bin/basedpyright-langserver --stdio"; else echo "CAND:basedpyright_venv="; fi`,
+    `BP_BIN=$(command -v basedpyright-langserver 2>/dev/null || true); if [ -n "$BP_BIN" ]; then if "$BP_BIN" --version >/dev/null 2>&1; then echo "CAND:basedpyright=$BP_BIN|$BP_BIN --stdio"; else NODE_BIN=$(command -v node 2>/dev/null || true); BP_JS=$(find "$HOME/.local/share/uv/tools/basedpyright" -name langserver.index.js 2>/dev/null | head -n 1); if [ -n "$NODE_BIN" ] && [ -n "$BP_JS" ]; then echo "CAND:basedpyright=$BP_JS|$NODE_BIN $BP_JS --stdio"; else echo "CAND:basedpyright="; fi; fi; else echo "CAND:basedpyright="; fi`,
+    `if [ -x .venv/bin/pyright-langserver ]; then echo "CAND:pyright_venv=.venv/bin/pyright-langserver|.venv/bin/pyright-langserver --stdio"; else echo "CAND:pyright_venv="; fi`,
+    `PR_BIN=$(command -v pyright-langserver 2>/dev/null || true); if [ -n "$PR_BIN" ]; then echo "CAND:pyright=$PR_BIN|$PR_BIN --stdio"; else echo "CAND:pyright="; fi`,
+    // Direct path check if config.server is a path
+    ...(directSpec
+      ? [
+          `DIRECT_BIN=${shellQuotePath(directSpec.executable)}; if [ -x "$DIRECT_BIN" ]; then echo "CAND:direct=$DIRECT_BIN"; elif RESOLVED_DIRECT=$(command -v "$DIRECT_BIN" 2>/dev/null || true) && [ -n "$RESOLVED_DIRECT" ]; then echo "CAND:direct=$RESOLVED_DIRECT"; else echo "CAND:direct="; fi`,
+        ]
+      : []),
+    // Available installer tools
+    `echo "TOOL:uv=$(command -v uv 2>/dev/null || true)"`,
+    `echo "TOOL:pip3=$(command -v pip3 2>/dev/null || true)"`,
+    `echo "TOOL:pip=$(command -v pip 2>/dev/null || true)"`,
+    `echo "TOOL:python3=$PY3_BIN"`,
+    `echo "TOOL:pipx=$(command -v pipx 2>/dev/null || true)"`,
+    `echo "TOOL:npm=$(command -v npm 2>/dev/null || true)"`,
+    `echo "TOOL:node=$(command -v node 2>/dev/null || true)"`,
+    // Pip index-url & trusted-host inspection (env -> pip config -> pip.conf fallback)
+    `PIP_BIN=$(command -v pip3 2>/dev/null || command -v pip 2>/dev/null || true)`,
+    `IDX_URL="$PIP_INDEX_URL"; TR_HOST="$PIP_TRUSTED_HOST"`,
+    `if [ -z "$IDX_URL" ] && [ -n "$PIP_BIN" ]; then IDX_URL=$("$PIP_BIN" config get global.index-url 2>/dev/null | head -n 1 || true); fi`,
+    `if [ -z "$TR_HOST" ] && [ -n "$PIP_BIN" ]; then TR_HOST=$("$PIP_BIN" config get global.trusted-host 2>/dev/null | tr '\\n' ' ' || true); fi`,
+    `if [ -z "$IDX_URL" ]; then for _f in "$PIP_CONFIG_FILE" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf; do if [ -n "$_f" ] && [ -r "$_f" ]; then _v=$(grep -iE '^[[:space:]]*index-url[[:space:]]*=' "$_f" 2>/dev/null | head -n 1 | sed -E 's/^[^=]+=[[:space:]]*//'); if [ -n "$_v" ]; then IDX_URL="$_v"; break; fi; fi; done; fi`,
+    `if [ -z "$TR_HOST" ]; then for _f in "$PIP_CONFIG_FILE" "$HOME/.config/pip/pip.conf" "$HOME/.pip/pip.conf" /etc/pip.conf; do if [ -n "$_f" ] && [ -r "$_f" ]; then _v=$(grep -iE '^[[:space:]]*trusted-host[[:space:]]*=' "$_f" 2>/dev/null | sed -E 's/^[^=]+=[[:space:]]*//' | tr '\\n' ' '); if [ -n "$_v" ]; then TR_HOST="$_v"; break; fi; fi; done; fi`,
+    `echo "PIP_INDEX_URL=$IDX_URL"`,
+    `echo "PIP_TRUSTED_HOST=$TR_HOST"`,
+  ]
+
+  const res = await execRemote(config, probeLines.join('\n'), 15000)
+  let pathEnv = ''
+  let pipIndexUrl = ''
+  let pipTrustedHost = ''
+  const candMap = new Map<string, { path: string | null; command?: string }>()
+  const tools: LspProbeReport['tools'] = {
+    uv: null,
+    pip: null,
+    pip3: null,
+    python3: null,
+    pipx: null,
+    npm: null,
+    node: null,
+  }
+
+  for (const rawLine of res.stdout.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (line.startsWith('ENV_PATH=')) {
+      pathEnv = line.slice('ENV_PATH='.length).trim()
+    } else if (line.startsWith('PIP_INDEX_URL=')) {
+      pipIndexUrl = line.slice('PIP_INDEX_URL='.length).trim()
+    } else if (line.startsWith('PIP_TRUSTED_HOST=')) {
+      pipTrustedHost = line.slice('PIP_TRUSTED_HOST='.length).trim()
+    } else if (line.startsWith('TOOL:')) {
+      const rest = line.slice('TOOL:'.length)
+      const eq = rest.indexOf('=')
+      if (eq > 0) {
+        const key = rest.slice(0, eq) as keyof LspProbeReport['tools']
+        const val = rest.slice(eq + 1).trim()
+        if (key in tools) {
+          tools[key] = val || null
+        }
+      }
+    } else if (line.startsWith('CAND:')) {
+      const rest = line.slice('CAND:'.length)
+      const eq = rest.indexOf('=')
+      if (eq > 0) {
+        const key = rest.slice(0, eq)
+        const val = rest.slice(eq + 1).trim()
+        if (!val) {
+          candMap.set(key, { path: null })
+        } else {
+          const pipe = val.indexOf('|')
+          if (pipe > 0) {
+            candMap.set(key, { path: val.slice(0, pipe).trim(), command: val.slice(pipe + 1).trim() })
+          } else {
+            candMap.set(key, { path: val })
+          }
+        }
+      }
+    }
+  }
+
+  const candidateDisplayOrder: Array<{ key: string; label: string }> = [
+    ...(directSpec ? [{ key: 'direct', label: directSpec.executable }] : []),
+    { key: 'ty_venv', label: '.venv/bin/ty' },
+    { key: 'ty', label: 'ty' },
+    { key: 'ty_py_venv', label: '.venv/bin/python -m ty' },
+    { key: 'ty_py', label: 'python3 -m ty' },
+    { key: 'basedpyright_venv', label: '.venv/bin/basedpyright-langserver' },
+    { key: 'basedpyright', label: 'basedpyright-langserver' },
+    { key: 'pyright_venv', label: '.venv/bin/pyright-langserver' },
+    { key: 'pyright', label: 'pyright-langserver' },
+  ]
+
+  const candidates: LspProbeCandidate[] = candidateDisplayOrder.map(({ key, label }) => {
+    const entry = candMap.get(key)
+    return {
+      name: label,
+      path: entry?.path ?? null,
+      ...(entry?.command ? { command: entry.command } : {}),
+    }
+  })
+
+  const pickByOrder = (keys: string[]): { serverName: string; command: string } | undefined => {
+    for (const k of keys) {
+      const entry = candMap.get(k)
+      if (k === 'direct' && directSpec && entry?.path) {
+        return { serverName: directSpec.serverName, command: directSpec.command }
+      }
+      if (entry?.command) {
+        const serverName = k.startsWith('ty')
+          ? 'ty'
+          : k.startsWith('basedpyright')
+            ? 'basedpyright'
+            : k.startsWith('pyright')
+              ? 'pyright'
+              : k
+        return { serverName, command: entry.command }
+      }
+    }
+    return undefined
+  }
+
+  let resolved: { serverName: string; command: string } | undefined
+  if (rawServer === 'custom') {
+    if (config.customCommand?.trim()) {
+      resolved = { serverName: 'custom', command: config.customCommand.trim() }
+    }
+  } else if (directSpec) {
+    resolved = pickByOrder(['direct'])
+  } else if (rawServer === 'ty') {
+    resolved = pickByOrder(['ty_venv', 'ty', 'ty_py_venv', 'ty_py'])
+  } else if (rawServer === 'basedpyright') {
+    resolved = pickByOrder(['basedpyright_venv', 'basedpyright'])
+  } else if (rawServer === 'pyright') {
+    resolved = pickByOrder(['pyright_venv', 'pyright'])
+  } else {
+    // auto preference: ty (Rust, ultra-fast, no Node needed) -> python -m ty -> basedpyright -> pyright
+    resolved = pickByOrder([
+      'ty_venv',
+      'ty',
+      'ty_py_venv',
+      'ty_py',
+      'basedpyright_venv',
+      'basedpyright',
+      'pyright_venv',
+      'pyright',
+    ])
+  }
+
+  const inferredTrustedHost = extractHttpUntrustedHost(pipIndexUrl, pipTrustedHost)
+  const rec = buildRecommendedInstall(rawServer, tools, inferredTrustedHost)
+
+  return {
+    targetLabel,
+    remoteRoot: config.remoteRoot || '',
+    pathEnv,
+    candidates,
+    tools,
+    ...(pipIndexUrl ? { pipIndexUrl } : {}),
+    ...(pipTrustedHost ? { pipTrustedHost } : {}),
+    ...(inferredTrustedHost ? { inferredTrustedHost } : {}),
+    ...(rec.command ? { recommendedInstallCommand: rec.command } : {}),
+    ...(rec.reason ? { recommendedInstallReason: rec.reason } : {}),
+    ...(resolved ? { resolved } : {}),
+  }
 }
 
 /**
@@ -370,65 +757,47 @@ export interface DetectedLspCommand {
  */
 export async function detectRemoteLspCommand(config: RemotePyLspConfig): Promise<DetectedLspCommand> {
   if (config.server === 'custom') {
-    if (!config.customCommand) {
+    if (!config.customCommand?.trim()) {
       throw new Error('server is set to "custom" but customCommand is empty')
     }
-    return { serverName: 'custom', command: config.customCommand }
+    const report = await probeRemoteLspEnvironment(config).catch((): LspProbeReport => ({
+      targetLabel: formatTargetLabel(config),
+      remoteRoot: config.remoteRoot || '',
+      pathEnv: '',
+      candidates: [],
+      tools: { uv: null, pip: null, pip3: null, python3: null, pipx: null, npm: null, node: null },
+      resolved: { serverName: 'custom', command: config.customCommand!.trim() },
+    }))
+    return { serverName: 'custom', command: config.customCommand.trim(), report }
   }
 
+  const report = await probeRemoteLspEnvironment(config)
+  if (!report.resolved) {
+    throw new LspNotFoundError(formatMissingLspError(report, config.server || 'auto'), report)
+  }
+  return {
+    serverName: report.resolved.serverName,
+    command: report.resolved.command,
+    report,
+  }
+}
+
+/**
+ * Execute an opt-in install command (from `probeRemoteLspEnvironment`) on the target host.
+ */
+export async function installRemoteLspOnHost(
+  config: RemotePyLspConfig,
+  installCommand: string,
+): Promise<{ ok: boolean; exitCode: number; stdout: string; stderr: string }> {
   const root = config.remoteRoot || '.'
-  const probeScript = [
-    `cd ${shellQuote(root)} 2>/dev/null || true`,
-    `if [ -x .venv/bin/ty ]; then echo "ty_venv:.venv/bin/ty server"; fi`,
-    `TY_BIN=$(command -v ty 2>/dev/null || true); if [ -n "$TY_BIN" ]; then echo "ty:$TY_BIN server"; fi`,
-    `if [ -x .venv/bin/basedpyright-langserver ]; then echo "basedpyright_venv:.venv/bin/basedpyright-langserver --stdio"; fi`,
-    `BP_BIN=$(command -v basedpyright-langserver 2>/dev/null || true); if [ -n "$BP_BIN" ]; then if "$BP_BIN" --version >/dev/null 2>&1; then echo "basedpyright:$BP_BIN --stdio"; else NODE_BIN=$(command -v node 2>/dev/null || true); BP_JS=$(find "$HOME/.local/share/uv/tools/basedpyright" -name langserver.index.js 2>/dev/null | head -n 1); if [ -n "$NODE_BIN" ] && [ -n "$BP_JS" ]; then echo "basedpyright:$NODE_BIN $BP_JS --stdio"; fi; fi; fi`,
-    `if [ -x .venv/bin/pyright-langserver ]; then echo "pyright_venv:.venv/bin/pyright-langserver --stdio"; fi`,
-    `PR_BIN=$(command -v pyright-langserver 2>/dev/null || true); if [ -n "$PR_BIN" ]; then echo "pyright:$PR_BIN --stdio"; fi`,
-  ].join('; ')
-  const res = await execRemote(config, probeScript, 12000)
-  const found = new Map<string, string>()
-  for (const rawLine of res.stdout.split(/\r?\n/)) {
-    const line = rawLine.trim()
-    const idx = line.indexOf(':')
-    if (idx > 0) {
-      found.set(line.slice(0, idx), line.slice(idx + 1).trim())
-    }
+  const script = `cd ${shellQuote(root)} 2>/dev/null || true\n${installCommand}`
+  const res = await execRemote(config, script, 180000)
+  return {
+    ok: res.code === 0,
+    exitCode: res.code,
+    stdout: res.stdout,
+    stderr: res.stderr,
   }
-
-  const pickByOrder = (keys: string[]): DetectedLspCommand | undefined => {
-    for (const k of keys) {
-      const cmd = found.get(k)
-      if (cmd) return { serverName: k.replace(/_venv$/, ''), command: cmd }
-    }
-    return undefined
-  }
-
-  if (config.server === 'ty') {
-    const picked = pickByOrder(['ty_venv', 'ty'])
-    if (!picked) throw new Error(`"ty" not found on ${formatTargetLabel(config)}. Install with: uv tool install ty`)
-    return picked
-  }
-  if (config.server === 'basedpyright') {
-    const picked = pickByOrder(['basedpyright_venv', 'basedpyright'])
-    if (!picked) throw new Error(`"basedpyright-langserver" not found on ${formatTargetLabel(config)}. Install with: uv tool install basedpyright`)
-    return picked
-  }
-  if (config.server === 'pyright') {
-    const picked = pickByOrder(['pyright_venv', 'pyright'])
-    if (!picked) throw new Error(`"pyright-langserver" not found on ${formatTargetLabel(config)}. Install with: npm i -g pyright`)
-    return picked
-  }
-
-  // auto preference: ty (Rust, ultra-fast, WSL1-safe) -> basedpyright -> pyright
-  const autoPicked = pickByOrder(['ty_venv', 'ty', 'basedpyright_venv', 'basedpyright', 'pyright_venv', 'pyright'])
-  if (!autoPicked) {
-    throw new Error(
-      `No Python LSP server (ty, basedpyright-langserver, or pyright-langserver) found on ${formatTargetLabel(config)}. `
-      + 'Install one via: uv tool install ty  (or uv tool install basedpyright)',
-    )
-  }
-  return autoPicked
 }
 
 /**

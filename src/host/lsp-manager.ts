@@ -1,7 +1,9 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
 import type {
   HoverResult,
+  InstallLspResult,
   LspPosition,
+  LspProbeReport,
   LspRange,
   LspStatusSnapshot,
   RemotePyLspConfig,
@@ -14,8 +16,11 @@ import {
   detectRemoteLspCommand,
   discoverLocalProjectRoot,
   formatTargetLabel,
+  installRemoteLspOnHost,
+  LspNotFoundError,
   mapToRemotePosixPath,
   posixPathToUri,
+  probeRemoteLspEnvironment,
   readRemoteFile,
   readRemoteLinePreviews,
   resolveDshRemoteByPosixPath,
@@ -56,6 +61,7 @@ export class RemotePyLspManager {
   private serverCommand?: string
   private lastError?: string
   private lastLatencyMs?: number
+  private lastProbeReport?: LspProbeReport
   private stderrTail: string[] = []
   private readonly openDocs = new Map<string, OpenDocState>()
 
@@ -82,12 +88,14 @@ export class RemotePyLspManager {
       pid: this.child?.pid,
       lastError: this.lastError,
       lastLatencyMs: this.lastLatencyMs,
+      probeReport: this.lastProbeReport,
       config: this.getConfig(),
     }
   }
 
   async updateConfig(nextConfig: RemotePyLspConfig): Promise<LspStatusSnapshot> {
     this.config = nextConfig
+    this.lastProbeReport = undefined
     await this.restart()
     return this.getStatus()
   }
@@ -148,6 +156,7 @@ export class RemotePyLspManager {
 
     try {
       const detected = await detectRemoteLspCommand(this.config)
+      this.lastProbeReport = detected.report
       this.resolvedServer = detected.serverName
       this.serverCommand = detected.command
 
@@ -206,7 +215,7 @@ export class RemotePyLspManager {
       const rootName = root.split('/').filter(Boolean).pop() || 'workspace'
       const initParams = {
         processId: null,
-        clientInfo: { name: 'dsh-py-nav', version: '0.1.0' },
+        clientInfo: { name: 'dsh-py-nav', version: '0.2.0' },
         rootPath: root,
         rootUri,
         workspaceFolders: [{ uri: rootUri, name: rootName }],
@@ -239,6 +248,9 @@ export class RemotePyLspManager {
       this.state = 'ready'
       this.log('info', `Python LSP ready (${detected.serverName}) in ${this.lastLatencyMs}ms`)
     } catch (err) {
+      if (err instanceof LspNotFoundError) {
+        this.lastProbeReport = err.report
+      }
       const stderrSummary = this.stderrTail.length ? ` | stderr: ${this.stderrTail.slice(-3).join(' ')}` : ''
       this.lastError = `${err instanceof Error ? err.message : String(err)}${stderrSummary}`
       this.state = 'error'
@@ -276,10 +288,12 @@ export class RemotePyLspManager {
   }
 
   /**
-   * Ensure a Python file is opened and up-to-date in the remote LSP.
-   * If text is omitted, reads the file directly from the remote host.
+   * Auto-bind to the matching `dsh-remote` SSH workspace or local Python project root for `inputPath`.
+   * Disposes any previous session if the target changed, without immediately starting the LSP.
    */
-  async syncDocument(inputPath: string, text?: string): Promise<OpenDocState> {
+  private bindTargetForPath(inputPath?: string): void {
+    if (!inputPath) return
+
     // 1. Interoperate with `dsh-remote` workspace mirrors (`.dsh-remote-meta.json`):
     //    Matches either a local mirror path OR a remote POSIX path belonging to a registered `dsh-remote` workspace.
     const mirror =
@@ -299,15 +313,21 @@ export class RemotePyLspManager {
           'info',
           `Detected dsh-remote workspace (${mirror.remoteRoot}) -> ssh://${mirror.sshTarget}:${mirror.sshPort ?? 22}`,
         )
-        await this.updateConfig({
+        this.disposeSession('retarget')
+        this.lastProbeReport = undefined
+        this.lastError = undefined
+        this.resolvedServer = undefined
+        this.serverCommand = undefined
+        this.config = {
           ...this.config,
           transport: 'ssh',
           sshTarget: mirror.sshTarget,
           sshPort: mirror.sshPort,
           remoteRoot: mirror.remoteRoot,
           localRoot: mirror.mirrorDir,
-        })
+        }
       }
+      return
     }
 
     // 2. Zero-config auto project-root discovery & multi-project switching when running directly on Linux/WSL
@@ -326,14 +346,92 @@ export class RemotePyLspManager {
           if (discovered && discovered !== curRoot) {
             this.log('info', `Auto-detected local Python project root: ${discovered}`)
             if (curRoot) {
-              await this.updateConfig({ ...this.config, remoteRoot: discovered })
-            } else {
-              this.config = { ...this.config, remoteRoot: discovered }
+              this.disposeSession('retarget')
+              this.lastProbeReport = undefined
+              this.lastError = undefined
+              this.resolvedServer = undefined
+              this.serverCommand = undefined
             }
+            this.config = { ...this.config, remoteRoot: discovered }
           }
         }
       }
     }
+  }
+
+  /**
+   * Probe the target host (auto-bound to `inputPath` if provided) for Python LSP servers & install tools.
+   */
+  async probe(inputPath?: string): Promise<LspProbeReport> {
+    this.bindTargetForPath(inputPath)
+    const report = await probeRemoteLspEnvironment(this.config)
+    this.lastProbeReport = report
+    if (report.resolved && !this.resolvedServer) {
+      this.resolvedServer = report.resolved.serverName
+      this.serverCommand = report.resolved.command
+    }
+    return report
+  }
+
+  /**
+   * Opt-in one-click installation of the recommended Python LSP server on the target host.
+   */
+  async installRecommendedLsp(inputPath?: string): Promise<InstallLspResult> {
+    this.bindTargetForPath(inputPath)
+    const report = await probeRemoteLspEnvironment(this.config)
+    this.lastProbeReport = report
+    if (report.resolved) {
+      await this.ensureStarted().catch(() => {})
+      return {
+        ok: true,
+        command: '(already installed)',
+        exitCode: 0,
+        stdout: `Already installed: ${report.resolved.command}`,
+        stderr: '',
+        status: this.getStatus(),
+      }
+    }
+    const cmd = report.recommendedInstallCommand
+    if (!cmd) {
+      return {
+        ok: false,
+        command: '',
+        exitCode: 1,
+        stdout: '',
+        stderr: report.recommendedInstallReason || 'No supported installer found on target host.',
+        status: this.getStatus(),
+      }
+    }
+
+    this.log('info', `Installing Python LSP on ${formatTargetLabel(this.config)}: ${cmd}`)
+    const installRes = await installRemoteLspOnHost(this.config, cmd)
+    // Re-probe and start LSP if installation succeeded
+    const postReport = await probeRemoteLspEnvironment(this.config).catch(() => report)
+    this.lastProbeReport = postReport
+    if (installRes.ok && postReport.resolved) {
+      this.lastError = undefined
+      try {
+        await this.restart()
+      } catch {
+        // Status will capture any startup error
+      }
+    }
+    return {
+      ok: installRes.ok && Boolean(postReport.resolved),
+      command: cmd,
+      exitCode: installRes.exitCode,
+      stdout: installRes.stdout,
+      stderr: installRes.stderr,
+      status: this.getStatus(),
+    }
+  }
+
+  /**
+   * Ensure a Python file is opened and up-to-date in the remote LSP.
+   * If text is omitted, reads the file directly from the remote host.
+   */
+  async syncDocument(inputPath: string, text?: string): Promise<OpenDocState> {
+    this.bindTargetForPath(inputPath)
 
     await this.ensureStarted()
     const rpc = this.rpc

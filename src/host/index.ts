@@ -12,7 +12,16 @@ import {
 
 export { RemotePyLspManager } from './lsp-manager.ts'
 export { loadPersistedConfig, normalizeConfig, savePersistedConfig } from './config.ts'
-export { listRemoteDirectory, mapToRemotePosixPath, readRemoteFile } from './transport.ts'
+export {
+  buildRecommendedInstall,
+  extractHttpUntrustedHost,
+  formatMissingLspError,
+  listRemoteDirectory,
+  mapToRemotePosixPath,
+  parseDirectServerSpec,
+  probeRemoteLspEnvironment,
+  readRemoteFile,
+} from './transport.ts'
 
 export const name = 'dsh-py-nav'
 
@@ -88,6 +97,18 @@ export async function dispatchAction(
       case 'restart': {
         await manager.restart()
         return { status: 200, body: manager.getStatus() }
+      }
+
+      case 'probe': {
+        const path = typeof payload.path === 'string' && payload.path ? payload.path : undefined
+        const probe = await manager.probe(path)
+        return { status: 200, body: { probe, status: manager.getStatus() } }
+      }
+
+      case 'install': {
+        const path = typeof payload.path === 'string' && payload.path ? payload.path : undefined
+        const result = await manager.installRecommendedLsp(path)
+        return { status: result.ok ? 200 : 500, body: result }
       }
 
       case 'files': {
