@@ -1,4 +1,11 @@
-import type { HoverResult, LspPosition, LspProbeReport, ResolvedLocation } from '../shared/protocol.ts'
+import {
+  applyIndexUrlToInstallCommand,
+  PYPI_MIRROR_PRESETS,
+  type HoverResult,
+  type LspPosition,
+  type LspProbeReport,
+  type ResolvedLocation,
+} from '../shared/protocol.ts'
 import { PyNavApiError, remotePyLspApi } from './api.ts'
 
 export interface DshRemoteBridgeDeps {
@@ -517,9 +524,84 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
     logBox.style.display = 'none'
 
     if (!report.resolved && report.recommendedInstallCommand) {
+      const baseCmd = report.recommendedInstallCommand
+      const supportsPyPiMirror = /^(?:uv\s+tool|pip3|pip|python3\s+-m\s+pip|pipx)\s+install\s+/.test(baseCmd)
+      let selectedPresetId = 'default'
+      let customUrl = ''
+
+      const getActiveIndexUrl = (): string | undefined => {
+        if (!supportsPyPiMirror) return undefined
+        if (selectedPresetId === 'custom') return customUrl.trim() || undefined
+        const preset = PYPI_MIRROR_PRESETS.find((p) => p.id === selectedPresetId)
+        return preset?.url || undefined
+      }
+
+      const getEffectiveCommand = (): { cmd: string; error?: string } => {
+        const idxUrl = getActiveIndexUrl()
+        if (!idxUrl) return { cmd: baseCmd }
+        try {
+          return { cmd: applyIndexUrlToInstallCommand(baseCmd, idxUrl) }
+        } catch (err) {
+          return { cmd: baseCmd, error: err instanceof Error ? err.message : String(err) }
+        }
+      }
+
       const cmdPre = document.createElement('pre')
       cmdPre.className = 'dsh-py-lsp-rw-setup-cmd'
-      cmdPre.textContent = report.recommendedInstallCommand
+      cmdPre.textContent = baseCmd
+
+      const mirrorErrorEl = document.createElement('div')
+      mirrorErrorEl.className = 'dsh-py-lsp-rw-setup-mirror-err'
+      mirrorErrorEl.style.display = 'none'
+
+      const syncCommandPreview = () => {
+        const res = getEffectiveCommand()
+        cmdPre.textContent = res.cmd
+        if (res.error) {
+          mirrorErrorEl.textContent = res.error
+          mirrorErrorEl.style.display = 'block'
+        } else {
+          mirrorErrorEl.style.display = 'none'
+        }
+      }
+
+      if (supportsPyPiMirror) {
+        const mirrorRow = document.createElement('div')
+        mirrorRow.className = 'dsh-py-lsp-rw-setup-mirror'
+
+        const label = document.createElement('label')
+        label.textContent = '镜像源'
+        const select = document.createElement('select')
+        select.className = 'dsh-pylsp-select'
+        select.style.maxWidth = 'none'
+        select.style.flex = '1'
+        for (const preset of PYPI_MIRROR_PRESETS) {
+          const opt = document.createElement('option')
+          opt.value = preset.id
+          opt.textContent = preset.label
+          select.appendChild(opt)
+        }
+
+        const customInput = document.createElement('input')
+        customInput.type = 'text'
+        customInput.className = 'dsh-py-lsp-rw-setup-input'
+        customInput.placeholder = 'https://pypi.tuna.tsinghua.edu.cn/simple'
+        customInput.style.display = 'none'
+
+        select.addEventListener('change', () => {
+          selectedPresetId = select.value
+          customInput.style.display = selectedPresetId === 'custom' ? 'block' : 'none'
+          syncCommandPreview()
+        })
+        customInput.addEventListener('input', () => {
+          customUrl = customInput.value
+          syncCommandPreview()
+        })
+
+        mirrorRow.append(label, select)
+        body.append(mirrorRow, customInput, mirrorErrorEl)
+      }
+
       body.appendChild(cmdPre)
 
       const actions = document.createElement('div')
@@ -530,12 +612,18 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
       installBtn.className = 'dsh-pylsp-btn dsh-pylsp-btn-primary'
       installBtn.textContent = `一键在 ${report.targetLabel} 安装`
       installBtn.addEventListener('click', async () => {
+        const eff = getEffectiveCommand()
+        if (eff.error) {
+          logBox.style.display = 'block'
+          logBox.textContent = eff.error
+          return
+        }
         installBtn.disabled = true
         installBtn.textContent = '正在安装中，请稍候…'
         logBox.style.display = 'block'
-        logBox.textContent = `$ ${report.recommendedInstallCommand}\n正在执行…`
+        logBox.textContent = `$ ${eff.cmd}\n正在执行…`
         try {
-          const res = await remotePyLspApi.install(filePath)
+          const res = await remotePyLspApi.install(filePath, getActiveIndexUrl())
           if (res.ok) {
             const srv = res.status.resolvedServer || 'ty'
             lastProbeReport = res.status.probeReport ?? null
@@ -561,7 +649,8 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
       copyBtn.className = 'dsh-pylsp-btn'
       copyBtn.textContent = '复制命令'
       copyBtn.addEventListener('click', () => {
-        void navigator.clipboard?.writeText(report.recommendedInstallCommand || '').then(() => {
+        const eff = getEffectiveCommand()
+        void navigator.clipboard?.writeText(eff.cmd).then(() => {
           copyBtn.textContent = '已复制 ✓'
           window.setTimeout(() => { copyBtn.textContent = '复制命令' }, 1800)
         })

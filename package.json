@@ -1,6 +1,6 @@
 {
   "name": "dsh-py-nav",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Python code navigation plugin (Go to Definition, Find References, Hover, Outline) for DeepSeek Harness — works on local Linux/WSL/Windows projects and SSH / dsh-remote workspaces via ty / basedpyright / pyright",
   "license": "MIT",
   "homepage": "https://github.com/Gipbear/dsh-py-nav",

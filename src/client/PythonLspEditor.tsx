@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { LspProbeReport, LspStatusSnapshot, RemotePyLspConfig, ResolvedLocation, SymbolItem } from '../shared/protocol.ts'
+import {
+  applyIndexUrlToInstallCommand,
+  PYPI_MIRROR_PRESETS,
+  type LspProbeReport,
+  type LspStatusSnapshot,
+  type RemotePyLspConfig,
+  type ResolvedLocation,
+  type SymbolItem,
+} from '../shared/protocol.ts'
 import { PyNavApiError, remotePyLspApi } from './api.ts'
 import {
   detectMonacoTheme,
@@ -75,6 +83,8 @@ export function PythonLspEditor({
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [installingLsp, setInstallingLsp] = useState(false)
   const [installLog, setInstallLog] = useState<string | null>(null)
+  const [mirrorPreset, setMirrorPreset] = useState<string>('default')
+  const [customMirrorUrl, setCustomMirrorUrl] = useState<string>('')
   const [loadingFile, setLoadingFile] = useState(false)
   const [showConfig, setShowConfig] = useState(false)
   const [draftConfig, setDraftConfig] = useState<Partial<RemotePyLspConfig>>({})
@@ -400,11 +410,26 @@ export function PythonLspEditor({
     }
   }, [currentEntry?.remotePath, onStatusChange, recordError])
 
+  const activeMirrorUrl =
+    mirrorPreset === 'custom'
+      ? customMirrorUrl.trim() || undefined
+      : PYPI_MIRROR_PRESETS.find((p) => p.id === mirrorPreset)?.url || undefined
+
+  const effectiveInstallCommand = (() => {
+    const base = probeReport?.recommendedInstallCommand
+    if (!base) return ''
+    try {
+      return applyIndexUrlToInstallCommand(base, activeMirrorUrl)
+    } catch {
+      return base
+    }
+  })()
+
   const handleOneClickInstall = useCallback(async () => {
     setInstallingLsp(true)
-    setInstallLog('正在目标机器执行安装，请稍候…')
+    setInstallLog(`$ ${effectiveInstallCommand}\n正在目标机器执行安装，请稍候…`)
     try {
-      const res = await remotePyLspApi.install(currentEntry?.remotePath)
+      const res = await remotePyLspApi.install(currentEntry?.remotePath, activeMirrorUrl)
       setStatus(res.status)
       if (res.status.probeReport) setProbeReport(res.status.probeReport)
       onStatusChange?.(res.status)
@@ -423,7 +448,7 @@ export function PythonLspEditor({
     } finally {
       setInstallingLsp(false)
     }
-  }, [attachEntryToEditor, currentEntry, onStatusChange])
+  }, [activeMirrorUrl, attachEntryToEditor, currentEntry, effectiveInstallCommand, onStatusChange])
 
   const handleSaveConfig = useCallback(async () => {
     setSavingConfig(true)
@@ -653,29 +678,56 @@ export function PythonLspEditor({
               {errorMsg}
             </div>
             {probeReport && !probeReport.resolved && probeReport.recommendedInstallCommand && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="dsh-pylsp-btn dsh-pylsp-btn-primary"
-                  disabled={installingLsp}
-                  onClick={() => void handleOneClickInstall()}
-                >
-                  {installingLsp ? '正在安装…' : `一键安装 (${probeReport.targetLabel})`}
-                </button>
-                <button
-                  type="button"
-                  className="dsh-pylsp-btn"
-                  onClick={() => void navigator.clipboard?.writeText(probeReport.recommendedInstallCommand || '')}
-                >
-                  复制命令
-                </button>
-                <button
-                  type="button"
-                  className="dsh-pylsp-btn"
-                  onClick={() => void handleProbe()}
-                >
-                  重新检测
-                </button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 6 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <select
+                    className="dsh-pylsp-select"
+                    aria-label="PyPI Mirror"
+                    value={mirrorPreset}
+                    onChange={(e) => setMirrorPreset(e.target.value)}
+                  >
+                    {PYPI_MIRROR_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                  {mirrorPreset === 'custom' && (
+                    <input
+                      type="text"
+                      className="dsh-py-lsp-rw-setup-input"
+                      style={{ width: 240 }}
+                      value={customMirrorUrl}
+                      onChange={(e) => setCustomMirrorUrl(e.target.value)}
+                      placeholder="https://pypi.tuna.tsinghua.edu.cn/simple"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className="dsh-pylsp-btn dsh-pylsp-btn-primary"
+                    disabled={installingLsp}
+                    onClick={() => void handleOneClickInstall()}
+                  >
+                    {installingLsp ? '正在安装…' : `一键安装 (${probeReport.targetLabel})`}
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-pylsp-btn"
+                    onClick={() => void navigator.clipboard?.writeText(effectiveInstallCommand)}
+                  >
+                    复制命令
+                  </button>
+                  <button
+                    type="button"
+                    className="dsh-pylsp-btn"
+                    onClick={() => void handleProbe()}
+                  >
+                    重新检测
+                  </button>
+                </div>
+                {activeMirrorUrl && (
+                  <code style={{ fontSize: 10.5, opacity: 0.9 }}>{effectiveInstallCommand}</code>
+                )}
               </div>
             )}
             {installLog && (

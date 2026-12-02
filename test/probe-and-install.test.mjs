@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {
   RemotePyLspManager,
+  applyIndexUrlToInstallCommand,
   buildRecommendedInstall,
   extractHttpUntrustedHost,
   formatMissingLspError,
@@ -108,6 +109,41 @@ console.log('=== 4. Unit tests: formatMissingLspError ===')
   assert.match(msg, /Probed: ty=MISSING/)
   assert.match(msg, /Tools: uv=MISSING, pip3=\/usr\/bin\/pip3/)
   assert.match(msg, /PATH: \/home\/dev\/\.local\/bin:\/usr\/bin/)
+}
+console.log('  OK')
+
+console.log('=== 4b. Unit tests: applyIndexUrlToInstallCommand (PyPI mirrors + security) ===')
+{
+  // System default leaves command untouched
+  assert.equal(
+    applyIndexUrlToInstallCommand('pip3 install --user --trusted-host corp.example.com ty', ''),
+    'pip3 install --user --trusted-host corp.example.com ty',
+  )
+  // Switching to TUNA (HTTPS) overrides pip mirror and strips old http trusted-host
+  assert.equal(
+    applyIndexUrlToInstallCommand(
+      'pip3 install --user --trusted-host corp.example.com ty',
+      'https://pypi.tuna.tsinghua.edu.cn/simple',
+    ),
+    'pip3 install -i https://pypi.tuna.tsinghua.edu.cn/simple --user ty',
+  )
+  // Switching uv to TUNA uses --default-index
+  assert.equal(
+    applyIndexUrlToInstallCommand('uv tool install ty', 'https://pypi.tuna.tsinghua.edu.cn/simple'),
+    'uv tool install --default-index https://pypi.tuna.tsinghua.edu.cn/simple ty',
+  )
+  // Custom http:// mirror auto-adds --allow-insecure-host for uv and --trusted-host for pip
+  assert.equal(
+    applyIndexUrlToInstallCommand('uv tool install ty', 'http://mirror.example.com/simple'),
+    'uv tool install --default-index http://mirror.example.com/simple --allow-insecure-host mirror.example.com ty',
+  )
+  assert.equal(
+    applyIndexUrlToInstallCommand('python3 -m pip install --user ty', 'http://mirror.example.com/simple'),
+    'python3 -m pip install -i http://mirror.example.com/simple --trusted-host mirror.example.com --user ty',
+  )
+  // Rejects shell injection / invalid protocol
+  assert.throws(() => applyIndexUrlToInstallCommand('uv tool install ty', 'https://pypi.org/simple; rm -rf /'))
+  assert.throws(() => applyIndexUrlToInstallCommand('uv tool install ty', 'file:///etc/passwd'))
 }
 console.log('  OK')
 

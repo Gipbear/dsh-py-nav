@@ -54,7 +54,7 @@ npm pack --pack-destination dist
 dsh plugin --profile web add dsh-py-nav
 
 # Or install directly from a GitHub Release tarball
-dsh plugin --profile web add https://github.com/Gipbear/dsh-py-nav/releases/download/v0.2.0/dsh-py-nav-0.2.0.tgz
+dsh plugin --profile web add https://github.com/Gipbear/dsh-py-nav/releases/download/v0.2.1/dsh-py-nav-0.2.1.tgz
 ```
 
 In **DSH Desktop**, open **Plugins** and install `dsh-py-nav`, then restart DSH.

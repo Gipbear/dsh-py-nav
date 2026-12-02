@@ -130,6 +130,77 @@ export interface InstallLspResult {
   status: LspStatusSnapshot
 }
 
+export const PYPI_MIRROR_PRESETS = [
+  { id: 'default', label: '系统默认（遵循机器 pip/uv 配置）', url: '' },
+  { id: 'tuna', label: '清华源 (TUNA)', url: 'https://pypi.tuna.tsinghua.edu.cn/simple' },
+  { id: 'aliyun', label: '阿里云镜像', url: 'https://mirrors.aliyun.com/pypi/simple/' },
+  { id: 'pypi', label: '官方 PyPI', url: 'https://pypi.org/simple' },
+  { id: 'custom', label: '自定义源 URL…', url: '' },
+] as const
+
+const UNSAFE_URL_CHARS = /[\s'"`$&;|<>\\()]/
+
+/**
+ * Validate an optional PyPI mirror URL (`http://` or `https://`, no shell metacharacters).
+ */
+export function sanitizePyPiIndexUrl(rawUrl?: string): string | undefined {
+  const trimmed = (rawUrl || '').trim()
+  if (!trimmed) return undefined
+  if (UNSAFE_URL_CHARS.test(trimmed)) {
+    throw new Error('Invalid PyPI index URL: contains unsupported whitespace or shell characters')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`Invalid PyPI index URL: "${trimmed}"`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Invalid PyPI index URL protocol "${parsed.protocol}" (expected http:// or https://)`)
+  }
+  if (!parsed.hostname) {
+    throw new Error(`Invalid PyPI index URL: missing hostname in "${trimmed}"`)
+  }
+  return trimmed
+}
+
+/**
+ * Apply an optional PyPI mirror `indexUrl` to a recommended Python LSP install command (`uv`, `pip`, `pipx`).
+ * Leaves non-Python commands (e.g. `npm`) untouched. Automatically adds `--trusted-host` / `--allow-insecure-host`
+ * when the chosen mirror uses plain `http://`.
+ */
+export function applyIndexUrlToInstallCommand(baseCommand: string, rawIndexUrl?: string): string {
+  const url = sanitizePyPiIndexUrl(rawIndexUrl)
+  if (!url) return baseCommand
+
+  const parsed = new URL(url)
+  const isHttp = parsed.protocol === 'http:'
+  const host = parsed.hostname
+
+  if (/^uv\s+tool\s+install\s+/.test(baseCommand)) {
+    const rest = baseCommand.replace(/^uv\s+tool\s+install\s+/, '')
+    const insecureFlag = isHttp ? ` --allow-insecure-host ${host}` : ''
+    return `uv tool install --default-index ${url}${insecureFlag} ${rest}`
+  }
+
+  const pipMatch = /^((?:pip3|pip|python3\s+-m\s+pip)\s+install\s+)(.+)$/.exec(baseCommand)
+  if (pipMatch) {
+    const prefix = pipMatch[1]
+    // Strip any previously auto-inferred --trusted-host for the system mirror before applying user's override
+    const cleanedRest = pipMatch[2].replace(/\s*--trusted-host\s+\S+/g, '').trim()
+    const trustedFlag = isHttp ? ` --trusted-host ${host}` : ''
+    return `${prefix}-i ${url}${trustedFlag} ${cleanedRest}`
+  }
+
+  if (/^pipx\s+install\s+/.test(baseCommand)) {
+    const rest = baseCommand.replace(/^pipx\s+install\s+/, '')
+    const pipArgs = `-i ${url}${isHttp ? ` --trusted-host ${host}` : ''}`
+    return `pipx install --pip-args="${pipArgs}" ${rest}`
+  }
+
+  return baseCommand
+}
+
 export interface LspStatusSnapshot {
   state: 'idle' | 'starting' | 'ready' | 'error'
   transport: TransportKind

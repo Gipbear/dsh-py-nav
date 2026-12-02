@@ -1,14 +1,15 @@
 import type { ChildProcessWithoutNullStreams } from 'node:child_process'
-import type {
-  HoverResult,
-  InstallLspResult,
-  LspPosition,
-  LspProbeReport,
-  LspRange,
-  LspStatusSnapshot,
-  RemotePyLspConfig,
-  ResolvedLocation,
-  SymbolItem,
+import {
+  applyIndexUrlToInstallCommand,
+  type HoverResult,
+  type InstallLspResult,
+  type LspPosition,
+  type LspProbeReport,
+  type LspRange,
+  type LspStatusSnapshot,
+  type RemotePyLspConfig,
+  type ResolvedLocation,
+  type SymbolItem,
 } from '../shared/protocol.ts'
 import { LspJsonRpcClient } from './jsonrpc.ts'
 import {
@@ -215,7 +216,7 @@ export class RemotePyLspManager {
       const rootName = root.split('/').filter(Boolean).pop() || 'workspace'
       const initParams = {
         processId: null,
-        clientInfo: { name: 'dsh-py-nav', version: '0.2.0' },
+        clientInfo: { name: 'dsh-py-nav', version: '0.2.1' },
         rootPath: root,
         rootUri,
         workspaceFolders: [{ uri: rootUri, name: rootName }],
@@ -375,8 +376,9 @@ export class RemotePyLspManager {
 
   /**
    * Opt-in one-click installation of the recommended Python LSP server on the target host.
+   * Optional `indexUrl` overrides the PyPI mirror (e.g. TUNA or a custom corporate mirror).
    */
-  async installRecommendedLsp(inputPath?: string): Promise<InstallLspResult> {
+  async installRecommendedLsp(inputPath?: string, indexUrl?: string): Promise<InstallLspResult> {
     this.bindTargetForPath(inputPath)
     const report = await probeRemoteLspEnvironment(this.config)
     this.lastProbeReport = report
@@ -391,8 +393,8 @@ export class RemotePyLspManager {
         status: this.getStatus(),
       }
     }
-    const cmd = report.recommendedInstallCommand
-    if (!cmd) {
+    const baseCmd = report.recommendedInstallCommand
+    if (!baseCmd) {
       return {
         ok: false,
         command: '',
@@ -403,6 +405,7 @@ export class RemotePyLspManager {
       }
     }
 
+    const cmd = applyIndexUrlToInstallCommand(baseCmd, indexUrl)
     this.log('info', `Installing Python LSP on ${formatTargetLabel(this.config)}: ${cmd}`)
     const installRes = await installRemoteLspOnHost(this.config, cmd)
     // Re-probe and start LSP if installation succeeded

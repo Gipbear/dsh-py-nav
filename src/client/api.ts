@@ -66,12 +66,16 @@ export const remotePyLspApi = {
     return callAction<{ probe: LspProbeReport; status: LspStatusSnapshot }>('probe', path ? { path } : {})
   },
 
-  async install(path?: string): Promise<InstallLspResult> {
+  async install(path?: string, indexUrl?: string): Promise<InstallLspResult> {
     const doFetch = getCarrierFetch()
     const res = await doFetch(API_ROUTE, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ action: 'install', ...(path ? { path } : {}) }),
+      body: JSON.stringify({
+        action: 'install',
+        ...(path ? { path } : {}),
+        ...(indexUrl ? { indexUrl } : {}),
+      }),
     })
     const text = await res.text()
     try {

@@ -10,6 +10,7 @@ import {
   resolveDshRemoteMirror,
 } from './transport.ts'
 
+export { applyIndexUrlToInstallCommand, PYPI_MIRROR_PRESETS, sanitizePyPiIndexUrl } from '../shared/protocol.ts'
 export { RemotePyLspManager } from './lsp-manager.ts'
 export { loadPersistedConfig, normalizeConfig, savePersistedConfig } from './config.ts'
 export {
@@ -107,7 +108,8 @@ export async function dispatchAction(
 
       case 'install': {
         const path = typeof payload.path === 'string' && payload.path ? payload.path : undefined
-        const result = await manager.installRecommendedLsp(path)
+        const indexUrl = typeof payload.indexUrl === 'string' && payload.indexUrl.trim() ? payload.indexUrl.trim() : undefined
+        const result = await manager.installRecommendedLsp(path, indexUrl)
         return { status: result.ok ? 200 : 500, body: result }
       }
 
