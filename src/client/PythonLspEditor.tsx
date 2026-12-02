@@ -1,0 +1,631 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { LspStatusSnapshot, RemotePyLspConfig, ResolvedLocation, SymbolItem } from '../shared/protocol.ts'
+import { remotePyLspApi } from './api.ts'
+import {
+  detectMonacoTheme,
+  ensureMonacoSetup,
+  ensureRemoteModel,
+  monaco,
+  registerEditorBinding,
+} from './monaco-setup.ts'
+
+export interface NavEntry {
+  remotePath: string
+  displayPath: string
+  text: string
+  line: number
+  column: number
+  external: boolean
+}
+
+export interface PythonLspEditorProps {
+  /** Initial file path (either POSIX remote path or DSH workspace/UNC path). */
+  initialPath: string
+  /** Optional initial text already loaded by DSH DocumentPreview. */
+  initialText?: string
+  /** Optional target line (1-based) to reveal on load or navigation. */
+  initialLine?: number
+  /** Whether word wrap is enabled. */
+  wrap?: boolean
+  /** Optional callback to also open a project file as a separate DSH sidebar tab. */
+  onOpenInSidebarTab?: (remotePath: string, line: number) => void
+  /** Optional callback when the currently displayed remote path changes. */
+  onActivePathChange?: (remotePath: string) => void
+  /** Optional external status snapshot (shared with workbench). */
+  externalStatus?: LspStatusSnapshot | null
+  /** Optional callback when user updates config from inline settings drawer. */
+  onStatusChange?: (status: LspStatusSnapshot) => void
+}
+
+function flattenSymbols(items: SymbolItem[], prefix = ''): Array<{ label: string; line: number; col: number }> {
+  const out: Array<{ label: string; line: number; col: number }> = []
+  for (const s of items) {
+    const label = prefix ? `${prefix}.${s.name}` : s.name
+    out.push({
+      label,
+      line: s.selectionRange.start.line + 1,
+      col: s.selectionRange.start.character + 1,
+    })
+    if (s.children?.length) {
+      out.push(...flattenSymbols(s.children, label))
+    }
+  }
+  return out
+}
+
+export function PythonLspEditor({
+  initialPath,
+  initialText,
+  initialLine,
+  wrap = false,
+  onOpenInSidebarTab,
+  onActivePathChange,
+  externalStatus,
+  onStatusChange,
+}: PythonLspEditorProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null)
+  const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
+
+  const [history, setHistory] = useState<NavEntry[]>([])
+  const [historyIdx, setHistoryIdx] = useState(-1)
+  const [symbols, setSymbols] = useState<Array<{ label: string; line: number; col: number }>>([])
+  const [refsPanel, setRefsPanel] = useState<{ symbol: string; locations: ResolvedLocation[] } | null>(null)
+  const [status, setStatus] = useState<LspStatusSnapshot | null>(externalStatus ?? null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [loadingFile, setLoadingFile] = useState(false)
+  const [showConfig, setShowConfig] = useState(false)
+  const [draftConfig, setDraftConfig] = useState<Partial<RemotePyLspConfig>>({})
+  const [savingConfig, setSavingConfig] = useState(false)
+
+  const currentEntry = historyIdx >= 0 ? history[historyIdx] : undefined
+  const activePathRef = useRef<string>('')
+
+  useEffect(() => {
+    if (externalStatus) setStatus(externalStatus)
+  }, [externalStatus])
+
+  const refreshStatus = useCallback(async () => {
+    try {
+      const s = await remotePyLspApi.status()
+      setStatus(s)
+      setDraftConfig(s.config)
+      onStatusChange?.(s)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    }
+  }, [onStatusChange])
+
+  useEffect(() => {
+    void refreshStatus()
+  }, [refreshStatus])
+
+  const revealInEditor = useCallback((line: number, column: number) => {
+    const editor = editorRef.current
+    if (!editor) return
+    const pos = { lineNumber: Math.max(1, line), column: Math.max(1, column) }
+    editor.setPosition(pos)
+    editor.revealPositionInCenter(pos)
+    editor.focus()
+  }, [])
+
+  const attachEntryToEditor = useCallback(
+    async (entry: NavEntry) => {
+      activePathRef.current = entry.remotePath
+      onActivePathChange?.(entry.remotePath)
+
+      const model = await ensureRemoteModel(entry.remotePath, entry.text)
+      const editor = editorRef.current
+      if (editor && editor.getModel() !== model) {
+        editor.setModel(model)
+      }
+      revealInEditor(entry.line, entry.column)
+
+      // Sync to remote LSP & fetch outline symbols asynchronously
+      try {
+        await remotePyLspApi.syncDocument(entry.remotePath, entry.text)
+        const [syms, st] = await Promise.all([
+          remotePyLspApi.symbols(entry.remotePath, entry.text).catch(() => [] as SymbolItem[]),
+          remotePyLspApi.status().catch(() => null),
+        ])
+        setSymbols(flattenSymbols(syms))
+        if (st) {
+          setStatus(st)
+          onStatusChange?.(st)
+        }
+        setErrorMsg(null)
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err))
+      }
+    },
+    [onActivePathChange, onStatusChange, revealInEditor],
+  )
+
+  const navigateTo = useCallback(
+    async (target: { remotePath: string; line: number; column: number; knownText?: string }) => {
+      // Save current cursor into current history entry before pushing
+      const editor = editorRef.current
+      const curPos = editor?.getPosition()
+
+      setLoadingFile(true)
+      setErrorMsg(null)
+      try {
+        let text = target.knownText
+        let resolvedPath = target.remotePath
+        let displayPath = target.remotePath
+        let external = false
+
+        if (text === undefined) {
+          const loaded = await remotePyLspApi.readFile(target.remotePath)
+          text = loaded.text
+          resolvedPath = loaded.remotePath
+          displayPath = loaded.relativePath ?? loaded.remotePath
+          external = loaded.external
+        } else {
+          // Resolve canonical remote path via syncDocument if possible
+          try {
+            const synced = await remotePyLspApi.syncDocument(target.remotePath, text)
+            resolvedPath = synced.remotePath
+            const root = status?.remoteRoot
+            if (root && resolvedPath.startsWith(`${root}/`)) {
+              displayPath = resolvedPath.slice(root.length + 1)
+            } else {
+              displayPath = resolvedPath
+            }
+          } catch {
+            // Keep provided path when LSP hasn't connected yet
+          }
+        }
+
+        const nextEntry: NavEntry = {
+          remotePath: resolvedPath,
+          displayPath,
+          text,
+          line: Math.max(1, target.line),
+          column: Math.max(1, target.column),
+          external,
+        }
+
+        setHistory((prev) => {
+          const sliced = prev.slice(0, historyIdx + 1)
+          if (sliced.length > 0 && curPos) {
+            const last = sliced[sliced.length - 1]
+            sliced[sliced.length - 1] = { ...last, line: curPos.lineNumber, column: curPos.column }
+          }
+          // Avoid pushing duplicate consecutive entries on same file & line
+          const tail = sliced[sliced.length - 1]
+          if (tail && tail.remotePath === nextEntry.remotePath && tail.line === nextEntry.line) {
+            sliced[sliced.length - 1] = nextEntry
+            setHistoryIdx(sliced.length - 1)
+            return sliced
+          }
+          const updated = [...sliced, nextEntry]
+          setHistoryIdx(updated.length - 1)
+          return updated
+        })
+
+        await attachEntryToEditor(nextEntry)
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : String(err))
+      } finally {
+        setLoadingFile(false)
+      }
+    },
+    [attachEntryToEditor, historyIdx, status?.remoteRoot],
+  )
+
+  const navigateToRef = useRef(navigateTo)
+  navigateToRef.current = navigateTo
+
+  const goBack = useCallback(() => {
+    if (historyIdx <= 0) return
+    const nextIdx = historyIdx - 1
+    setHistoryIdx(nextIdx)
+    const entry = history[nextIdx]
+    if (entry) void attachEntryToEditor(entry)
+  }, [attachEntryToEditor, history, historyIdx])
+
+  const goForward = useCallback(() => {
+    if (historyIdx < 0 || historyIdx >= history.length - 1) return
+    const nextIdx = historyIdx + 1
+    setHistoryIdx(nextIdx)
+    const entry = history[nextIdx]
+    if (entry) void attachEntryToEditor(entry)
+  }, [attachEntryToEditor, history, historyIdx])
+
+  const goBackRef = useRef(goBack)
+  goBackRef.current = goBack
+  const goForwardRef = useRef(goForward)
+  goForwardRef.current = goForward
+
+  // Initialize Monaco editor instance once
+  useEffect(() => {
+    const host = containerRef.current
+    if (!host) return
+
+    ensureMonacoSetup()
+    const editor = monaco.editor.create(host, {
+      language: 'python',
+      theme: detectMonacoTheme(),
+      readOnly: true,
+      automaticLayout: true,
+      minimap: { enabled: false },
+      fontSize: 13,
+      lineHeight: 20,
+      scrollBeyondLastLine: false,
+      wordWrap: wrap ? 'on' : 'off',
+      renderLineHighlight: 'all',
+      gotoLocation: {
+        multipleDefinitions: 'peek',
+        multipleReferences: 'peek',
+      },
+      contextmenu: true,
+      smoothScrolling: true,
+    })
+    editorRef.current = editor
+
+    // Alt+Left / Alt+Right navigation history
+    editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => goBackRef.current())
+    editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.RightArrow, () => goForwardRef.current())
+
+    const disposeBinding = registerEditorBinding(editor, {
+      getPath: () => activePathRef.current,
+      onNavigate: (target) => {
+        void navigateToRef.current(target)
+      },
+      onReferencesResult: (locations, symbol) => {
+        setRefsPanel({ symbol, locations })
+      },
+    })
+
+    // Watch theme attribute changes
+    const observer = new MutationObserver(() => {
+      monaco.editor.setTheme(detectMonacoTheme())
+    })
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-color-scheme', 'class'],
+    })
+
+    return () => {
+      observer.disconnect()
+      disposeBinding()
+      editor.dispose()
+      editorRef.current = null
+    }
+  }, [])
+
+  // Update wordWrap reactively
+  useEffect(() => {
+    editorRef.current?.updateOptions({ wordWrap: wrap ? 'on' : 'off' })
+  }, [wrap])
+
+  // Load initial / changed file props (skip if already navigated here internally so target line isn't reset)
+  useEffect(() => {
+    if (!initialPath) return
+    if (
+      activePathRef.current === initialPath &&
+      initialText === undefined &&
+      initialLine === undefined
+    ) {
+      return
+    }
+    void navigateToRef.current({
+      remotePath: initialPath,
+      line: initialLine ?? 1,
+      column: 1,
+      knownText: initialText,
+    })
+  }, [initialPath, initialText, initialLine])
+
+  const triggerDefinition = useCallback(async () => {
+    const editor = editorRef.current
+    if (!editor || !currentEntry) return
+    const pos = editor.getPosition()
+    if (!pos) return
+    try {
+      const locs = await remotePyLspApi.definition(
+        currentEntry.remotePath,
+        { line: pos.lineNumber - 1, character: pos.column - 1 },
+        editor.getValue(),
+      )
+      if (locs.length === 0) {
+        setErrorMsg('No definition found at cursor')
+        return
+      }
+      const first = locs[0]
+      await navigateTo({
+        remotePath: first.remotePath,
+        line: first.range.start.line + 1,
+        column: first.range.start.character + 1,
+      })
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    }
+  }, [currentEntry, navigateTo])
+
+  const triggerReferences = useCallback(async () => {
+    const editor = editorRef.current
+    if (!editor || !currentEntry) return
+    const pos = editor.getPosition()
+    if (!pos) return
+    try {
+      const locs = await remotePyLspApi.references(
+        currentEntry.remotePath,
+        { line: pos.lineNumber - 1, character: pos.column - 1 },
+        true,
+        editor.getValue(),
+      )
+      const word = editor.getModel()?.getWordAtPosition(pos)?.word ?? 'symbol'
+      setRefsPanel({ symbol: word, locations: locs })
+      // Also open Monaco's native Peek References widget for IDE-like experience
+      editor.trigger('dsh-py-nav', 'editor.action.referenceSearch.trigger', null)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    }
+  }, [currentEntry])
+
+  const handleSaveConfig = useCallback(async () => {
+    setSavingConfig(true)
+    setErrorMsg(null)
+    try {
+      const updated = await remotePyLspApi.updateConfig(draftConfig)
+      setStatus(updated)
+      setDraftConfig(updated.config)
+      onStatusChange?.(updated)
+      setShowConfig(false)
+      if (currentEntry) {
+        await attachEntryToEditor(currentEntry)
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setSavingConfig(false)
+    }
+  }, [attachEntryToEditor, currentEntry, draftConfig, onStatusChange])
+
+  const dotClass =
+    status?.state === 'ready'
+      ? 'dsh-pylsp-dot-ready'
+      : status?.state === 'starting'
+        ? 'dsh-pylsp-dot-starting'
+        : status?.state === 'error'
+          ? 'dsh-pylsp-dot-error'
+          : 'dsh-pylsp-dot-idle'
+
+  return (
+    <div className="dsh-pylsp-root" data-dsh-py-nav-editor>
+      <div className="dsh-pylsp-toolbar">
+        <button
+          type="button"
+          className="dsh-pylsp-btn"
+          title="Navigate Back (Alt+Left)"
+          disabled={historyIdx <= 0}
+          onClick={goBack}
+        >
+          ←
+        </button>
+        <button
+          type="button"
+          className="dsh-pylsp-btn"
+          title="Navigate Forward (Alt+Right)"
+          disabled={historyIdx < 0 || historyIdx >= history.length - 1}
+          onClick={goForward}
+        >
+          →
+        </button>
+
+        <span
+          className="dsh-pylsp-breadcrumb"
+          title={currentEntry?.remotePath ?? initialPath}
+          data-pylsp-current-path={currentEntry?.remotePath ?? initialPath}
+        >
+          {loadingFile ? 'Loading…' : currentEntry?.displayPath ?? initialPath}
+        </span>
+
+        {currentEntry?.external && (
+          <span className="dsh-pylsp-badge dsh-pylsp-badge-ext" title="External library / site-packages (read-only)">
+            EXT · RO
+          </span>
+        )}
+
+        {symbols.length > 0 && (
+          <select
+            className="dsh-pylsp-select"
+            aria-label="Document Outline"
+            defaultValue=""
+            onChange={(e) => {
+              const idx = Number(e.target.value)
+              const sym = symbols[idx]
+              if (sym) revealInEditor(sym.line, sym.col)
+            }}
+          >
+            <option value="">Outline ({symbols.length})</option>
+            {symbols.map((s, i) => (
+              <option key={`${s.label}-${s.line}-${i}`} value={i}>
+                {s.label} :{s.line}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <button
+          type="button"
+          className="dsh-pylsp-btn"
+          title="Go to Definition (F12 or Ctrl+Click)"
+          onClick={() => void triggerDefinition()}
+          data-pylsp-action="definition"
+        >
+          Def (F12)
+        </button>
+        <button
+          type="button"
+          className="dsh-pylsp-btn"
+          title="Find All References (Shift+F12)"
+          onClick={() => void triggerReferences()}
+          data-pylsp-action="references"
+        >
+          Refs
+        </button>
+
+        {onOpenInSidebarTab && currentEntry && !currentEntry.external && (
+          <button
+            type="button"
+            className="dsh-pylsp-btn"
+            title="Open current file in a dedicated DSH tab"
+            onClick={() => onOpenInSidebarTab(currentEntry.remotePath, currentEntry.line)}
+          >
+            Open Tab
+          </button>
+        )}
+
+        <button
+          type="button"
+          className="dsh-pylsp-badge"
+          title="Configure Python Nav LSP connection"
+          onClick={() => {
+            setDraftConfig(status?.config ?? {})
+            setShowConfig((v) => !v)
+          }}
+          data-pylsp-status={status?.state ?? 'idle'}
+          style={{ cursor: 'pointer', background: 'transparent', color: 'inherit' }}
+        >
+          <span className={`dsh-pylsp-dot ${dotClass}`} />
+          <span>
+            {status
+              ? `${status.targetLabel} · ${status.resolvedServer ?? status.config.server}${
+                  status.lastLatencyMs !== undefined ? ` · ${status.lastLatencyMs}ms` : ''
+                }`
+              : 'LSP'}
+          </span>
+        </button>
+      </div>
+
+      {showConfig && (
+        <div className="dsh-pylsp-config-panel" data-pylsp-config-panel>
+          <div className="dsh-pylsp-field">
+            <label>Transport</label>
+            <select
+              value={draftConfig.transport ?? 'wsl'}
+              onChange={(e) =>
+                setDraftConfig((c) => ({ ...c, transport: e.target.value as RemotePyLspConfig['transport'] }))
+              }
+            >
+              <option value="wsl">WSL (Windows Subsystem for Linux)</option>
+              <option value="ssh">SSH (Remote Linux Server)</option>
+              <option value="local">Local POSIX</option>
+            </select>
+          </div>
+
+          {draftConfig.transport === 'wsl' && (
+            <div className="dsh-pylsp-field">
+              <label>WSL Distro</label>
+              <input
+                value={draftConfig.wslDistro ?? 'Ubuntu'}
+                onChange={(e) => setDraftConfig((c) => ({ ...c, wslDistro: e.target.value }))}
+                placeholder="Ubuntu"
+              />
+            </div>
+          )}
+
+          {draftConfig.transport === 'ssh' && (
+            <div className="dsh-pylsp-field">
+              <label>SSH Target</label>
+              <input
+                value={draftConfig.sshTarget ?? ''}
+                onChange={(e) => setDraftConfig((c) => ({ ...c, sshTarget: e.target.value }))}
+                placeholder="ubuntu@10.0.0.5"
+              />
+            </div>
+          )}
+
+          <div className="dsh-pylsp-field">
+            <label>Remote Project Root</label>
+            <input
+              value={draftConfig.remoteRoot ?? ''}
+              onChange={(e) => setDraftConfig((c) => ({ ...c, remoteRoot: e.target.value }))}
+              placeholder="/home/grizz/py-lsp-demo"
+            />
+          </div>
+
+          <div className="dsh-pylsp-field">
+            <label>LSP Engine</label>
+            <select
+              value={draftConfig.server ?? 'auto'}
+              onChange={(e) =>
+                setDraftConfig((c) => ({ ...c, server: e.target.value as RemotePyLspConfig['server'] }))
+              }
+            >
+              <option value="auto">Auto (ty → basedpyright → pyright)</option>
+              <option value="ty">ty server</option>
+              <option value="basedpyright">basedpyright-langserver</option>
+              <option value="pyright">pyright-langserver</option>
+            </select>
+          </div>
+
+          <div className="dsh-pylsp-field" style={{ justifyContent: 'flex-end', flexDirection: 'row', alignItems: 'flex-end', gap: 6 }}>
+            <button
+              type="button"
+              className="dsh-pylsp-btn dsh-pylsp-btn-primary"
+              disabled={savingConfig}
+              onClick={() => void handleSaveConfig()}
+            >
+              {savingConfig ? 'Connecting…' : 'Save & Connect'}
+            </button>
+            <button type="button" className="dsh-pylsp-btn" onClick={() => setShowConfig(false)}>
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
+
+      {errorMsg && (
+        <div className="dsh-pylsp-banner" data-pylsp-error>
+          <span>{errorMsg}</span>
+          <button type="button" className="dsh-pylsp-btn" onClick={() => setErrorMsg(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      <div className="dsh-pylsp-editor-wrap" ref={containerRef} />
+
+      {refsPanel && (
+        <div className="dsh-pylsp-refs-panel" data-pylsp-refs-panel>
+          <div className="dsh-pylsp-refs-header">
+            <span>
+              References for <code>{refsPanel.symbol}</code> ({refsPanel.locations.length})
+            </span>
+            <button type="button" className="dsh-pylsp-btn" onClick={() => setRefsPanel(null)}>
+              Close
+            </button>
+          </div>
+          <div className="dsh-pylsp-refs-list">
+            {refsPanel.locations.length === 0 ? (
+              <div style={{ padding: '8px 10px', opacity: 0.7, fontSize: 12 }}>No references found.</div>
+            ) : (
+              refsPanel.locations.map((loc, idx) => (
+                <button
+                  type="button"
+                  key={`${loc.remotePath}:${loc.range.start.line}:${loc.range.start.character}:${idx}`}
+                  className="dsh-pylsp-ref-row"
+                  onClick={() =>
+                    void navigateTo({
+                      remotePath: loc.remotePath,
+                      line: loc.range.start.line + 1,
+                      column: loc.range.start.character + 1,
+                    })
+                  }
+                >
+                  <span className="dsh-pylsp-ref-loc">
+                    {(loc.relativePath ?? loc.remotePath)}:{loc.range.start.line + 1}
+                  </span>
+                  {loc.preview && <span className="dsh-pylsp-ref-code">{loc.preview}</span>}
+                </button>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

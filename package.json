@@ -1,0 +1,72 @@
+{
+  "name": "dsh-py-nav",
+  "version": "0.1.0",
+  "description": "Python code navigation plugin (Go to Definition, Find References, Hover, Outline) for DeepSeek Harness — works on local Linux/WSL/Windows projects and SSH / dsh-remote workspaces via ty / basedpyright / pyright",
+  "license": "MIT",
+  "homepage": "https://github.com/Gipbear/dsh-py-nav",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Gipbear/dsh-py-nav.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Gipbear/dsh-py-nav/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "python",
+    "lsp",
+    "ty",
+    "basedpyright",
+    "monaco"
+  ],
+  "type": "module",
+  "main": "lib/index.js",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/index.js",
+    "lib/index.js.map",
+    "lib/client.js",
+    "lib/client.js.map",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "engines": {
+      "dsh": ">=0.2.0-0 <0.3.0"
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-sidebar-documentpreview"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test:wsl": "node test/wsl-lsp.integration.mjs",
+    "test:local": "node test/remote-linux-local.integration.mjs",
+    "test:ssh": "node test/ssh-dsh-remote.integration.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.4"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "esbuild": "^0.25.0",
+    "monaco-editor": "^0.52.2",
+    "typescript": "^5.7.3"
+  }
+}
