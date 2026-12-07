@@ -8,7 +8,7 @@ Python code navigation plugin for **DeepSeek Harness (DSH)** — brings VS Code-
 - **Native DSH `.py`/`.pyi` Document Preview (Monaco Editor)**: Replaces static read-only previews with an offline-bundled Monaco Editor wired to persistent Python LSP.
 - **Dedicated `Python Nav` Sidebar Tab**: Browse and navigate local, WSL, or SSH Python repositories directly from DSH's right sidebar.
 - **Zero-config Local Linux / Ubuntu mode**: When running directly on Ubuntu / Linux, defaults to `transport: 'local'` and automatically discovers & switches Python project roots (`pyproject.toml`, `pyrightconfig.json`, `ty.toml`, `setup.py`, `.venv`, `.git`).
-- **Dual-carrier compatible**: Registers `/api/py-nav` on `ctx.connection.fetch` (Electron Desktop IPC + Web HTTP) with `webServer` fallback.
+- **Dual-carrier compatible**: Registers `/api/py-nav` exclusively on `ctx.connection.fetch` (built-in DSH host Peer admission for Web HTTP + Electron Desktop IPC).
 - **Fast persistent Python LSP**: Auto-detects `ty` (Astral's Rust Python LSP), `python3 -m ty`, `basedpyright-langserver`, or `pyright-langserver` across `.venv`, `~/.local/bin`, uv tools, pipx, pyenv, conda, and system `PATH`.
 - **Smart Environment Diagnostics & One-Click Install**: Proactively probes the target host (local / WSL / SSH) when opening `.py` files. If no Python LSP is installed, the status badge alerts you (`⚠ PyNav: 缺 LSP`) and opens an interactive setup card tailored to the host's actual tools (`uv`, `pip --user`, auto `--trusted-host` for internal `http://` PyPI mirrors, or `npm`) with a one-click **Install** button and full `PATH`/candidate probe details.
 
@@ -54,7 +54,7 @@ npm pack --pack-destination dist
 dsh plugin --profile web add dsh-py-nav
 
 # Or install directly from a GitHub Release tarball
-dsh plugin --profile web add https://github.com/Gipbear/dsh-py-nav/releases/download/v0.2.1/dsh-py-nav-0.2.1.tgz
+dsh plugin --profile web add https://github.com/Gipbear/dsh-py-nav/releases/download/v0.2.2/dsh-py-nav-0.2.2.tgz
 ```
 
 In **DSH Desktop**, open **Plugins** and install `dsh-py-nav`, then restart DSH.

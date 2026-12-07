@@ -216,7 +216,7 @@ export class RemotePyLspManager {
       const rootName = root.split('/').filter(Boolean).pop() || 'workspace'
       const initParams = {
         processId: null,
-        clientInfo: { name: 'dsh-py-nav', version: '0.2.1' },
+        clientInfo: { name: 'dsh-py-nav', version: '0.2.2' },
         rootPath: root,
         rootUri,
         workspaceFolders: [{ uri: rootUri, name: rootName }],

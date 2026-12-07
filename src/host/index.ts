@@ -39,14 +39,6 @@ interface HostConnectionLike {
   }
 }
 
-interface HostWebServerLike {
-  register(route: {
-    kind: 'exact' | 'prefix'
-    path: string
-    handler: (req: IncomingMessage, res: ServerResponse) => void | Promise<void>
-  }): () => void
-}
-
 interface HostContextLike {
   logger?: {
     info?: (...args: unknown[]) => void
@@ -56,7 +48,6 @@ interface HostContextLike {
   effect(callback: () => void | (() => void), label?: string): void
   inject(deps: string[], callback: (ctx: HostContextLike & {
     connection?: HostConnectionLike
-    webServer?: HostWebServerLike
   }) => void): void
 }
 
@@ -267,8 +258,8 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 }
 
 /**
- * Node HTTP handler (used by standalone tests and legacy webServer fallback).
- * Supports both unified POST `/api/remote-py-lsp` ({ action, ... }) and subpath REST routes.
+ * Node HTTP handler used by standalone integration tests.
+ * Supports both unified POST `/api/py-nav` ({ action, ... }) and subpath REST routes.
  */
 export function createApiHandler(manager: RemotePyLspManager) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -336,13 +327,12 @@ export function apply(ctx: HostContextLike, config?: Partial<RemotePyLspConfig>)
   }, 'dsh-py-nav: lifecycle')
 
   const fetchHandler = createFetchHandler(manager)
-  let registeredViaConnection = false
 
-  // Preferred carrier-neutral registration: works on BOTH DSH Desktop (Electron IPC) and DSH Web (HTTP).
+  // Carrier-neutral DSH host route with built-in Peer admission check (`ctx.connection.fetch.register`):
+  // works seamlessly across BOTH DSH Desktop (Electron IPC) and DSH Web (authenticated HTTP).
   ctx.inject(['connection'], (connCtx) => {
     const fetchRegistry = connCtx.connection?.fetch
     if (!fetchRegistry) return
-    registeredViaConnection = true
     connCtx.effect(
       () => fetchRegistry.register({
         path: API_PATH,
@@ -351,16 +341,6 @@ export function apply(ctx: HostContextLike, config?: Partial<RemotePyLspConfig>)
         fetch: fetchHandler,
       }),
       'dsh-py-nav: connection fetch api',
-    )
-  })
-
-  // Fallback for custom hosts that expose webServer without connection.fetch
-  const httpHandler = createApiHandler(manager)
-  ctx.inject(['webServer'], (webCtx) => {
-    if (registeredViaConnection || !webCtx.webServer) return
-    webCtx.effect(
-      () => webCtx.webServer!.register({ kind: 'prefix', path: API_PATH, handler: httpHandler }),
-      'dsh-py-nav: webserver fallback api',
     )
   })
 }
