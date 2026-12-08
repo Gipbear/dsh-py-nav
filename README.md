@@ -19,7 +19,7 @@ Python code navigation plugin for **DeepSeek Harness (DSH)** — brings VS Code-
 | `Ctrl+Click` / `F12` | Go to Definition (same file, cross-file, or external `.venv` / typeshed) |
 | `Shift+F12` | Find All References across the workspace |
 | `Ctrl + Hover` | Type signature & docstring tooltip |
-| `Alt+Left` / `Alt+Right` | Navigate Back / Forward |
+| `Alt+Left` / `Alt+Right` / Mouse Back & Forward | Navigate Back / Forward |
 | `Esc` | Dismiss References drawer or Definition picker |
 
 ## Prerequisites (on the host running Python)
@@ -54,7 +54,7 @@ npm pack --pack-destination dist
 dsh plugin --profile web add dsh-py-nav
 
 # Or install directly from a GitHub Release tarball
-dsh plugin --profile web add https://github.com/Gipbear/dsh-py-nav/releases/download/v0.2.2/dsh-py-nav-0.2.2.tgz
+dsh plugin --profile web add https://github.com/Gipbear/dsh-py-nav/releases/download/v0.2.3/dsh-py-nav-0.2.3.tgz
 ```
 
 In **DSH Desktop**, open **Plugins** and install `dsh-py-nav`, then restart DSH.

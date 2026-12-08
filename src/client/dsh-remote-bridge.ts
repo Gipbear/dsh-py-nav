@@ -297,12 +297,20 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
     hoverEl = div
   }
 
-  const pushHistory = (point: NavPoint) => {
+  const CURSOR_HISTORY_LINE_GAP = 5
+
+  const pushHistory = (point: NavPoint, forceNew = true) => {
     const prev = navIndex >= 0 ? navStack[navIndex] : undefined
-    if (prev && prev.remotePath === point.remotePath && prev.line === point.line) return
+    if (prev && prev.remotePath === point.remotePath) {
+      if (prev.line === point.line) return
+      if (!forceNew && Math.abs(prev.line - point.line) < CURSOR_HISTORY_LINE_GAP) {
+        navStack[navIndex] = point
+        return
+      }
+    }
     navStack.splice(navIndex + 1)
     navStack.push(point)
-    if (navStack.length > 50) navStack.shift()
+    if (navStack.length > 80) navStack.shift()
     navIndex = navStack.length - 1
   }
 
@@ -452,7 +460,7 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
         badge.type = 'button'
         badge.setAttribute('data-py-lsp-badge', '')
         badge.className = 'dsh-py-lsp-rw-badge'
-        badge.title = 'dsh-py-nav: Ctrl+Click / F12 跳定义 · Shift+F12 查引用 · Ctrl+悬停看类型 · Alt+←/→ 返回 (点击查看环境/安装)'
+        badge.title = 'dsh-py-nav: Ctrl+Click / F12 跳定义 · Shift+F12 查引用 · Ctrl+悬停看类型 · Alt+←/→ 或鼠标侧键前进后退 (点击查看环境/安装)'
         badge.addEventListener('click', (ev) => {
           ev.preventDefault()
           ev.stopPropagation()
@@ -799,12 +807,22 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
       ? e.target
       : null
 
-    // Track last cursor position inside read-only CodeView for F12 / Shift+F12
+    // Track last cursor position inside read-only CodeView for F12 / Shift+F12 & cursor history
     if (!ta) {
       const hit = positionFromCodeViewPoint(found.el, e.clientX, e.clientY)
       if (hit) {
         lastPointerPos = { container: found.el, path: found.path, pos: hit.pos, word: hit.word }
+        if (!(e.ctrlKey || e.metaKey) && e.button === 0) {
+          pushHistory({ sessionId: getSessionIdFor(found.el), remotePath: found.path, line: hit.pos.line + 1 }, false)
+        }
       }
+    } else if (!(e.ctrlKey || e.metaKey) && e.button === 0) {
+      // Plain click inside editable textarea: record caret line into navigation history
+      window.setTimeout(() => {
+        const info = positionFromTextarea(ta)
+        lastPointerPos = { container: found.el, path: found.path, pos: info.pos, word: info.word, text: info.text }
+        pushHistory({ sessionId: getSessionIdFor(found.el), remotePath: found.path, line: info.pos.line + 1 }, false)
+      }, 0)
     }
 
     if (!(e.ctrlKey || e.metaKey) || e.button !== 0) return
@@ -868,6 +886,58 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
     }, 200)
   }
 
+  const findVisibleRwPyContainer = (): { el: HTMLElement; path: string } | null => {
+    const candidates = document.querySelectorAll('[data-rw-file]')
+    for (const node of candidates) {
+      const el = node as HTMLElement
+      const path = el.getAttribute('data-rw-file')
+      if (!isPythonFilePath(path)) continue
+      if (el.offsetParent !== null) return { el, path }
+    }
+    return null
+  }
+
+  const navigateHistory = (
+    direction: -1 | 1,
+    foundHint?: { el: HTMLElement; path: string } | null,
+  ): boolean => {
+    const targetIndex = navIndex + direction
+    if (targetIndex < 0 || targetIndex >= navStack.length) return false
+    const found =
+      foundHint
+      ?? findRwFileContainer(document.activeElement)
+      ?? (lastPointerPos && document.contains(lastPointerPos.container)
+        ? { el: lastPointerPos.container, path: lastPointerPos.path }
+        : null)
+      ?? findVisibleRwPyContainer()
+    if (!found) return false
+
+    navIndex = targetIndex
+    const dest = navStack[navIndex]
+    if (dest.remotePath === found.path) {
+      scrollWithinSameRwFile(found.el, dest.line)
+    } else {
+      deps.openRemoteFile(dest.sessionId ?? getSessionIdFor(found.el), dest.remotePath, dest.line)
+    }
+    return true
+  }
+
+  const onMouseDown = (e: MouseEvent) => {
+    if (e.button !== 3 && e.button !== 4) return
+    const found = findRwFileContainer(e.target)
+    if (!found) return
+    e.preventDefault()
+    e.stopPropagation()
+    navigateHistory(e.button === 3 ? -1 : 1, found)
+  }
+
+  const onSideButtonSuppress = (e: MouseEvent) => {
+    if (e.button !== 3 && e.button !== 4) return
+    if (!findRwFileContainer(e.target)) return
+    e.preventDefault()
+    e.stopPropagation()
+  }
+
   const onKeyDown = (e: KeyboardEvent) => {
     if (e.key === 'Control' || e.key === 'Meta') {
       ctrlHeld = true
@@ -881,21 +951,20 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
       return
     }
 
-    // Alt+Left / Alt+Right navigation history inside dsh-remote
-    if (e.altKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
-      const targetIndex = e.key === 'ArrowLeft' ? navIndex - 1 : navIndex + 1
-      if (targetIndex >= 0 && targetIndex < navStack.length) {
-        const found = findRwFileContainer(document.activeElement) ?? (lastPointerPos ? { el: lastPointerPos.container, path: lastPointerPos.path } : null)
-        if (found) {
+    // Alt+Left / Alt+Right and BrowserBack / BrowserForward navigation history inside dsh-remote
+    const isNavBack = (e.altKey && e.key === 'ArrowLeft') || e.key === 'BrowserBack'
+    const isNavForward = (e.altKey && e.key === 'ArrowRight') || e.key === 'BrowserForward'
+    if (isNavBack || isNavForward) {
+      const found =
+        findRwFileContainer(document.activeElement)
+        ?? (lastPointerPos && document.contains(lastPointerPos.container)
+          ? { el: lastPointerPos.container, path: lastPointerPos.path }
+          : null)
+        ?? findVisibleRwPyContainer()
+      if (found) {
+        if (navigateHistory(isNavBack ? -1 : 1, found) || e.key === 'BrowserBack' || e.key === 'BrowserForward') {
           e.preventDefault()
           e.stopPropagation()
-          navIndex = targetIndex
-          const dest = navStack[navIndex]
-          if (dest.remotePath === found.path) {
-            scrollWithinSameRwFile(found.el, dest.line)
-          } else {
-            deps.openRemoteFile(dest.sessionId ?? getSessionIdFor(found.el), dest.remotePath, dest.line)
-          }
           return
         }
       }
@@ -961,6 +1030,9 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
   updateBadges()
 
   document.addEventListener('click', onClick, true)
+  document.addEventListener('mousedown', onMouseDown, true)
+  document.addEventListener('mouseup', onSideButtonSuppress, true)
+  document.addEventListener('auxclick', onSideButtonSuppress, true)
   document.addEventListener('mousemove', onMouseMove, true)
   document.addEventListener('keydown', onKeyDown, true)
   document.addEventListener('keyup', onKeyUp, true)
@@ -969,6 +1041,9 @@ export function installDshRemoteEditorBridge(deps: DshRemoteBridgeDeps): () => v
   return () => {
     observer.disconnect()
     document.removeEventListener('click', onClick, true)
+    document.removeEventListener('mousedown', onMouseDown, true)
+    document.removeEventListener('mouseup', onSideButtonSuppress, true)
+    document.removeEventListener('auxclick', onSideButtonSuppress, true)
     document.removeEventListener('mousemove', onMouseMove, true)
     document.removeEventListener('keydown', onKeyDown, true)
     document.removeEventListener('keyup', onKeyUp, true)

@@ -71,6 +71,7 @@ export function PythonLspEditor({
   externalStatus,
   onStatusChange,
 }: PythonLspEditorProps) {
+  const rootRef = useRef<HTMLDivElement | null>(null)
   const containerRef = useRef<HTMLDivElement | null>(null)
   const editorRef = useRef<monaco.editor.IStandaloneCodeEditor | null>(null)
 
@@ -92,6 +93,9 @@ export function PythonLspEditor({
 
   const currentEntry = historyIdx >= 0 ? history[historyIdx] : undefined
   const activePathRef = useRef<string>('')
+  const suppressCursorHistoryRef = useRef<boolean>(false)
+  const historyIdxRef = useRef<number>(-1)
+  historyIdxRef.current = historyIdx
 
   const recordError = useCallback((err: unknown) => {
     setErrorMsg(err instanceof Error ? err.message : String(err))
@@ -129,9 +133,14 @@ export function PythonLspEditor({
     const editor = editorRef.current
     if (!editor) return
     const pos = { lineNumber: Math.max(1, line), column: Math.max(1, column) }
-    editor.setPosition(pos)
-    editor.revealPositionInCenter(pos)
-    editor.focus()
+    suppressCursorHistoryRef.current = true
+    try {
+      editor.setPosition(pos)
+      editor.revealPositionInCenter(pos)
+      editor.focus()
+    } finally {
+      suppressCursorHistoryRef.current = false
+    }
   }, [])
 
   const attachEntryToEditor = useCallback(
@@ -294,6 +303,33 @@ export function PythonLspEditor({
     editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.LeftArrow, () => goBackRef.current())
     editor.addCommand(monaco.KeyMod.Alt | monaco.KeyCode.RightArrow, () => goForwardRef.current())
 
+    // Record explicit user cursor clicks (>= 5 lines away) into Back/Forward navigation history
+    const disposeCursorHistory = editor.onDidChangeCursorPosition((ev) => {
+      if (suppressCursorHistoryRef.current) return
+      if (ev.reason !== monaco.editor.CursorChangeReason.Explicit) return
+      const line = ev.position.lineNumber
+      const column = ev.position.column
+      setHistory((prev) => {
+        const idx = historyIdxRef.current
+        if (idx < 0 || idx >= prev.length) return prev
+        const cur = prev[idx]
+        if (!cur || cur.remotePath !== activePathRef.current) return prev
+        if (cur.line === line && cur.column === column) return prev
+        if (Math.abs(cur.line - line) < 5) {
+          const next = prev.slice()
+          next[idx] = { ...cur, line, column }
+          return next
+        }
+        const sliced = prev.slice(0, idx + 1)
+        sliced.push({ ...cur, line, column })
+        if (sliced.length > 80) sliced.shift()
+        const nextIdx = sliced.length - 1
+        historyIdxRef.current = nextIdx
+        setHistoryIdx(nextIdx)
+        return sliced
+      })
+    })
+
     const disposeBinding = registerEditorBinding(editor, {
       getPath: () => activePathRef.current,
       onNavigate: (target) => {
@@ -315,9 +351,51 @@ export function PythonLspEditor({
 
     return () => {
       observer.disconnect()
+      disposeCursorHistory.dispose()
       disposeBinding()
       editor.dispose()
       editorRef.current = null
+    }
+  }, [])
+
+  // Mouse side buttons (XButton1=3 Back, XButton2=4 Forward) and BrowserBack/BrowserForward keys
+  useEffect(() => {
+    const root = rootRef.current
+    if (!root) return
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return
+      e.preventDefault()
+      e.stopPropagation()
+      if (e.button === 3) goBackRef.current()
+      else goForwardRef.current()
+    }
+    const onSuppress = (e: MouseEvent) => {
+      if (e.button !== 3 && e.button !== 4) return
+      e.preventDefault()
+      e.stopPropagation()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'BrowserBack') {
+        e.preventDefault()
+        e.stopPropagation()
+        goBackRef.current()
+      } else if (e.key === 'BrowserForward') {
+        e.preventDefault()
+        e.stopPropagation()
+        goForwardRef.current()
+      }
+    }
+
+    root.addEventListener('mousedown', onMouseDown, true)
+    root.addEventListener('mouseup', onSuppress, true)
+    root.addEventListener('auxclick', onSuppress, true)
+    root.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      root.removeEventListener('mousedown', onMouseDown, true)
+      root.removeEventListener('mouseup', onSuppress, true)
+      root.removeEventListener('auxclick', onSuppress, true)
+      root.removeEventListener('keydown', onKeyDown, true)
     }
   }, [])
 
@@ -480,12 +558,12 @@ export function PythonLspEditor({
           : 'dsh-pylsp-dot-idle'
 
   return (
-    <div className="dsh-pylsp-root" data-dsh-py-nav-editor>
+    <div className="dsh-pylsp-root" ref={rootRef} data-dsh-py-nav-editor>
       <div className="dsh-pylsp-toolbar">
         <button
           type="button"
           className="dsh-pylsp-btn"
-          title="Navigate Back (Alt+Left)"
+          title="Navigate Back (Alt+Left / Mouse Back)"
           disabled={historyIdx <= 0}
           onClick={goBack}
         >
@@ -494,7 +572,7 @@ export function PythonLspEditor({
         <button
           type="button"
           className="dsh-pylsp-btn"
-          title="Navigate Forward (Alt+Right)"
+          title="Navigate Forward (Alt+Right / Mouse Forward)"
           disabled={historyIdx < 0 || historyIdx >= history.length - 1}
           onClick={goForward}
         >
